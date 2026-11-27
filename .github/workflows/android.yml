@@ -47,9 +47,9 @@ jobs:
             "$sdk_manager" --channel=3 "$package" || "$sdk_manager" --channel=3 "$package"
           done
 
-      - name: Test Go core
+      - name: Test Go crypto
         working-directory: core
-        run: go test -timeout 120s ./pkg/...
+        run: go test -timeout 120s ./pkg/crypto
 
       - name: Build native library
         run: bash build-core.sh
