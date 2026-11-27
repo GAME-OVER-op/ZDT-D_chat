@@ -1,0 +1,2 @@
+-keep class com.example.engine.YggNativeCoreBridge { *; }
+-keep class com.zdtd.chat.** { *; }

@@ -1,0 +1,120 @@
+package com.zdtd.chat.ui.theme
+
+import androidx.compose.foundation.isSystemInDarkTheme
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.material3.lightColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.staticCompositionLocalOf
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import com.zdtd.chat.core.ChatRole
+
+private val LocalChatDark = staticCompositionLocalOf { true }
+
+/** Семантические цвета для существующих экранов; основа — тональные поверхности ZDT-D. */
+object ZdtPalette {
+    val BrandRed @Composable get() = MaterialTheme.colorScheme.primary
+    val BrandRedDeep = Color(0xFFC11623)
+    val BrandBlue @Composable get() = MaterialTheme.colorScheme.secondary
+    val BrandYellow @Composable get() = MaterialTheme.colorScheme.tertiary
+    val Teal @Composable get() = if (LocalChatDark.current) Color(0xFF5EDBC8) else Color(0xFF006A60)
+    val Green @Composable get() = if (LocalChatDark.current) Color(0xFF77DD9C) else Color(0xFF17683A)
+
+    val Background @Composable get() = MaterialTheme.colorScheme.background
+    val DeepBackground @Composable get() = MaterialTheme.colorScheme.surfaceContainerLowest
+    val Surface @Composable get() = MaterialTheme.colorScheme.surface
+    val SurfaceAlt @Composable get() = MaterialTheme.colorScheme.surfaceContainerHigh
+    val Border @Composable get() = MaterialTheme.colorScheme.outlineVariant
+    val Divider @Composable get() = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+    val NavBackground @Composable get() = MaterialTheme.colorScheme.surfaceContainer
+    val NavBorder @Composable get() = Divider
+
+    val TextPrimary @Composable get() = MaterialTheme.colorScheme.onSurface
+    val TextSecondary @Composable get() = MaterialTheme.colorScheme.onSurfaceVariant
+    val TextMuted @Composable get() = if (LocalChatDark.current) Color(0xFFA0A6B0) else Color(0xFF555C66)
+}
+
+@Composable
+fun ChatRole.color(): Color = when (this) {
+    ChatRole.PEER -> ZdtPalette.BrandBlue
+    ChatRole.NODE -> ZdtPalette.BrandYellow
+    ChatRole.ADMIN -> ZdtPalette.BrandRed
+}
+
+/** Моноширинный стиль для crypto_id и ключей. */
+val MonoStyle: TextStyle = TextStyle(fontFamily = FontFamily.Monospace)
+
+private val DarkChatColors = darkColorScheme(
+    primary = Color(0xFFFF6471),
+    onPrimary = Color(0xFF2A0407),
+    primaryContainer = Color(0xFF7A1019),
+    onPrimaryContainer = Color(0xFFFFD9DC),
+    secondary = Color(0xFF71BCFF),
+    onSecondary = Color(0xFF00253D),
+    secondaryContainer = Color(0xFF124A73),
+    onSecondaryContainer = Color(0xFFCDE7FF),
+    tertiary = Color(0xFFFFD12A),
+    onTertiary = Color(0xFF3A2E00),
+    tertiaryContainer = Color(0xFF5E4A00),
+    onTertiaryContainer = Color(0xFFFFE9A6),
+    error = Color(0xFFFFB4AB),
+    onError = Color(0xFF690005),
+    errorContainer = Color(0xFF511219),
+    onErrorContainer = Color(0xFFFFDAD6),
+    background = Color(0xFF0B0D10),
+    onBackground = Color(0xFFE3E2E6),
+    surface = Color(0xFF121419),
+    onSurface = Color(0xFFE3E2E6),
+    surfaceVariant = Color(0xFF42474E),
+    onSurfaceVariant = Color(0xFFC2C7CF),
+    surfaceContainerLowest = Color(0xFF06080B),
+    surfaceContainerLow = Color(0xFF14161B),
+    surfaceContainer = Color(0xFF181A1F),
+    surfaceContainerHigh = Color(0xFF22242A),
+    surfaceContainerHighest = Color(0xFF2D2F35),
+    outline = Color(0xFF8C9199),
+    outlineVariant = Color(0xFF42474E),
+    scrim = Color(0xFF000000),
+)
+
+private val LightChatColors = lightColorScheme(
+    primary = Color(0xFFC11623), onPrimary = Color.White,
+    primaryContainer = Color(0xFFFFDADC), onPrimaryContainer = Color(0xFF400008),
+    secondary = Color(0xFF0966AE), onSecondary = Color.White,
+    secondaryContainer = Color(0xFFCDE7FF), onSecondaryContainer = Color(0xFF001D32),
+    tertiary = Color(0xFF735B00), onTertiary = Color.White,
+    tertiaryContainer = Color(0xFFFFE08B), onTertiaryContainer = Color(0xFF241A00),
+    error = Color(0xFFBA1A1A), onError = Color.White,
+    errorContainer = Color(0xFFFFDAD6), onErrorContainer = Color(0xFF410002),
+    background = Color(0xFFFCFCFF), onBackground = Color(0xFF1A1C20),
+    surface = Color(0xFFFCFCFF), onSurface = Color(0xFF1A1C20),
+    surfaceVariant = Color(0xFFDDE2EB), onSurfaceVariant = Color(0xFF42474E),
+    surfaceContainerLowest = Color.White,
+    surfaceContainerLow = Color(0xFFF4F4F8),
+    surfaceContainer = Color(0xFFEEEEF2),
+    surfaceContainerHigh = Color(0xFFE8E9ED),
+    surfaceContainerHighest = Color(0xFFE2E3E7),
+    outline = Color(0xFF72777F), outlineVariant = Color(0xFFC2C7CF),
+)
+
+/** Скругления Material 3, единые для карточек, чипов и полей. */
+private val ChatShapes = Shapes(
+    extraSmall = RoundedCornerShape(8.dp),
+    small = RoundedCornerShape(12.dp),
+    medium = RoundedCornerShape(16.dp),
+    large = RoundedCornerShape(24.dp),
+    extraLarge = RoundedCornerShape(32.dp),
+)
+
+@Composable
+fun ZDTChatTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {
+    CompositionLocalProvider(LocalChatDark provides dark) {
+        MaterialTheme(colorScheme = if (dark) DarkChatColors else LightChatColors, shapes = ChatShapes, content = content)
+    }
+}
