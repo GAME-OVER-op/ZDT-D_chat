@@ -55,7 +55,7 @@ jobs:
         run: bash build-core.sh
 
       - name: Test and lint Android app
-        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug
+        run: ./gradlew --no-daemon --console=plain --info :app:testDebugUnitTest :app:lintDebug
 
       - name: Build and verify signed APK
         shell: bash
