@@ -1,4 +1,6 @@
 import org.gradle.api.JavaVersion
+import org.gradle.api.artifacts.ArtifactRepositoryContainer
+import org.gradle.api.tasks.testing.Test
 import java.util.Base64
 
 plugins {
@@ -69,6 +71,10 @@ android {
     }
 
     testOptions { unitTests { isIncludeAndroidResources = true } }
+}
+
+tasks.withType<Test>().configureEach {
+    systemProperty("robolectric.dependency.repo.url", ArtifactRepositoryContainer.MAVEN_CENTRAL_URL)
 }
 
 dependencies {
