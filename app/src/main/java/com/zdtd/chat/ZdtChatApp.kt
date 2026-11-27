@@ -6,6 +6,7 @@ import androidx.lifecycle.ViewModelStore
 import androidx.lifecycle.ViewModelStoreOwner
 import com.zdtd.chat.core.ChatTransport
 import com.zdtd.chat.service.ChatForegroundService
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Процесс приложения живёт дольше экрана: соединение чата не обрывается при повороте
@@ -19,6 +20,7 @@ class ZdtChatApp : Application(), ViewModelStoreOwner {
     var chatTransports: List<ChatTransport>? = null
     var chatVisible: Boolean = false
     var pauseNetwork: (() -> Unit)? = null
+    var networkState: StateFlow<ChatUiState>? = null
 
     companion object {
         /** Освободить transports и хранилище, не дожидаясь убийства процесса. */
@@ -27,6 +29,7 @@ class ZdtChatApp : Application(), ViewModelStoreOwner {
             app.viewModelStore.clear() // VM останавливает transports в onCleared
             app.chatTransports = null
             app.pauseNetwork = null
+            app.networkState = null
         }
 
         fun pauseBackgroundRuntime(context: Context) {

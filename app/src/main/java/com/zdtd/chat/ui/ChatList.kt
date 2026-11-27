@@ -14,10 +14,12 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.Close
@@ -34,7 +36,6 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Badge
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -42,8 +43,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBar
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -68,7 +67,6 @@ import com.zdtd.chat.ui.theme.ZdtPalette
 /**
  * Экран списка чатов в стиле Telegram: общий чат закреплён сверху, ниже — личные диалоги.
  */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChatListScreen(
     state: ChatUiState,
@@ -99,20 +97,21 @@ fun ChatListScreen(
         modifier = modifier.fillMaxSize(),
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = colors.background),
-                title = {
-                    ChatsConnectionTitle(state)
-                },
-                actions = {
+            Surface(
+                modifier = Modifier.fillMaxWidth().statusBarsPadding().padding(start = 12.dp, end = 12.dp, top = 8.dp, bottom = 6.dp),
+                shape = RoundedCornerShape(24.dp), color = colors.surface.copy(alpha = 0.96f),
+                border = BorderStroke(1.dp, colors.outline.copy(alpha = 0.18f)),
+            ) {
+                Row(Modifier.height(58.dp).padding(start = 16.dp, end = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) { ChatsConnectionTitle(state) }
                     IconButton(onClick = onQrClick) {
                         Icon(Icons.Filled.QrCode2, contentDescription = "QR-контакт")
                     }
                     IconButton(onClick = onProfileClick, modifier = Modifier.semantics { contentDescription = "Мой профиль" }) {
                         Avatar(state.me.avatarBase64, state.me.displayName, ZdtPalette.BrandRed, 32.dp)
                     }
-                },
-            )
+                }
+            }
         },
         floatingActionButton = {
             FloatingActionButton(onClick = onCreateRoom) { Icon(Icons.Filled.Add, "Создать закрытый чат") }
