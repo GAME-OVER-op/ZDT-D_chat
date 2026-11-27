@@ -3,6 +3,7 @@
 .idea/
 build/
 /app/src/main/jniLibs/
+/dist/
 *.iml
 *.apk
 *.aab

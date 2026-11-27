@@ -1,0 +1,88 @@
+name: Build standalone ZDT Chat
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: '1.25.14'
+          cache-dependency-path: core/go.sum
+
+      - name: Install Android SDK and NDK
+        shell: bash
+        run: |
+          sdkmanager --licenses < <(yes) > /dev/null
+          sdkmanager --channel=3 'platforms;android-37.0' 'build-tools;37.0.0' 'ndk;30.0.16248370'
+
+      - name: Test Go core
+        working-directory: core
+        run: go test -timeout 120s ./pkg/...
+
+      - name: Build native library
+        run: bash build-core.sh
+
+      - name: Test and lint Android app
+        run: ./gradlew --no-daemon :app:testDebugUnitTest :app:lintDebug
+
+      - name: Build and verify signed APK
+        shell: bash
+        env:
+          CHAT_RELEASE_KEYSTORE_BASE64: ${{ secrets.CHAT_RELEASE_KEYSTORE_BASE64 }}
+          CHAT_SIGNING_STORE_PASSWORD: ${{ secrets.CHAT_SIGNING_STORE_PASSWORD }}
+          CHAT_SIGNING_KEY_ALIAS: ${{ secrets.CHAT_SIGNING_KEY_ALIAS }}
+          CHAT_SIGNING_KEY_PASSWORD: ${{ secrets.CHAT_SIGNING_KEY_PASSWORD }}
+          CHAT_COMMUNITY_ROOM_ID: ${{ secrets.CHAT_COMMUNITY_ROOM_ID }}
+          CHAT_COMMUNITY_RENDEZVOUS_TOPIC: ${{ secrets.CHAT_COMMUNITY_RENDEZVOUS_TOPIC }}
+        run: |
+          for name in CHAT_RELEASE_KEYSTORE_BASE64 CHAT_SIGNING_STORE_PASSWORD CHAT_SIGNING_KEY_ALIAS CHAT_SIGNING_KEY_PASSWORD CHAT_COMMUNITY_ROOM_ID CHAT_COMMUNITY_RENDEZVOUS_TOPIC; do
+            if [[ -z "${!name}" ]]; then
+              echo "::error::Missing GitHub Actions secret: $name"
+              exit 1
+            fi
+          done
+          umask 077
+          key_store=$(mktemp "${RUNNER_TEMP}/chat-signing.XXXXXX.jks")
+          trap 'rm -f -- "$key_store"' EXIT
+          printf '%s' "$CHAT_RELEASE_KEYSTORE_BASE64" | base64 --decode > "$key_store"
+          unset CHAT_RELEASE_KEYSTORE_BASE64
+          CHAT_SIGNING_STORE_FILE="$key_store" ./gradlew --no-daemon :app:assembleRelease
+
+          apk=app/build/outputs/apk/release/app-release.apk
+          "$ANDROID_HOME/build-tools/37.0.0/apksigner" verify --verbose "$apk"
+          for lib in libygggram.so libjingle_peerconnection_so.so; do
+            unzip -Z1 "$apk" "lib/arm64-v8a/$lib"
+          done
+
+          mkdir -p dist
+          cp "$apk" dist/ZDT-Chat-arm64-v8a.apk
+          cd dist
+          sha256sum ZDT-Chat-arm64-v8a.apk > ZDT-Chat-arm64-v8a.apk.sha256
+
+      - name: Upload APK and checksum
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: ZDT-Chat-arm64-v8a
+          path: |
+            dist/ZDT-Chat-arm64-v8a.apk
+            dist/ZDT-Chat-arm64-v8a.apk.sha256
+          if-no-files-found: error
