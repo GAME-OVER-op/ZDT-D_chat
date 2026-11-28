@@ -1,6 +1,14 @@
 package com.zdtd.chat.ui
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.provider.Settings
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -8,11 +16,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.zdtd.chat.ChatViewModel
 import com.zdtd.chat.ZdtChatApp
-import com.zdtd.chat.service.BackgroundChoice
 import com.zdtd.chat.service.ChatForegroundService
 import com.zdtd.chat.service.NetworkConsent
 import com.zdtd.chat.transport.LanMeshTransport
@@ -22,24 +30,29 @@ import com.zdtd.chat.transport.YggMeshTransport
 @Composable
 internal fun MaintainChatNetwork(activity: ComponentActivity, app: ZdtChatApp, vm: ChatViewModel) {
     val consent = remember(app) { NetworkConsent(app) }
-    var choice by remember(consent) { mutableStateOf(consent.background) }
     val lifecycle = activity.lifecycle
+    val stage by lifecycle.currentStateFlow.collectAsState()
+    var batteryRequestRunning by remember { mutableStateOf(false) }
+    val batteryRequest = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
+        batteryRequestRunning = false
+    }
+    val notifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { }
     DisposableEffect(lifecycle, vm) {
         fun startNetwork() {
             app.chatVisible = true
             app.pauseNetwork = { vm.attachTransports(emptyList()) }
+            app.networkState = vm.uiState
             val transports = app.chatTransports ?: listOf(
                 MqttRendezvousTransport(), YggMeshTransport(vm.currentMnemonic(), app.filesDir), LanMeshTransport(app),
             ).also { app.chatTransports = it }
             vm.attachTransports(transports)
-            if (consent.background == BackgroundChoice.KEEP_ON) ChatForegroundService.start(activity)
         }
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_START -> startNetwork()
                 Lifecycle.Event.ON_STOP -> if (!activity.isChangingConfigurations) {
                     app.chatVisible = false
-                    if (consent.background != BackgroundChoice.KEEP_ON || !ChatForegroundService.active) vm.attachTransports(emptyList())
+                    if (!consent.backgroundAllowed || !ChatForegroundService.active) vm.attachTransports(emptyList())
                 }
                 else -> Unit
             }
@@ -48,29 +61,26 @@ internal fun MaintainChatNetwork(activity: ComponentActivity, app: ZdtChatApp, v
         onDispose { lifecycle.removeObserver(observer) }
     }
 
-    if (choice == BackgroundChoice.ASK) {
-        var forward by remember { mutableStateOf(false) }
-        fun decide(keepOn: Boolean) {
-            consent.decide(keepOn, forward)
-            choice = consent.background
-            if (choice == BackgroundChoice.KEEP_ON && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                ChatForegroundService.start(activity)
-            }
+    LaunchedEffect(stage, batteryRequestRunning) {
+        if (stage != Lifecycle.State.RESUMED || batteryRequestRunning) return@LaunchedEffect
+        if (consent.shouldRequestBatteryExemption()) {
+            batteryRequestRunning = true
+            runCatching {
+                batteryRequest.launch(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.fromParts("package", activity.packageName, null)))
+            }.onFailure { batteryRequestRunning = false }
+            return@LaunchedEffect
         }
-        AlertDialog(
-            onDismissRequest = { decide(false) }, title = { Text("Поддерживать связь в фоне?") },
-            text = {
-                Column {
-                    Text("Если разрешите, после сворачивания чат продолжит доставлять сообщения через фоновую службу. Это расходует заряд и трафик. Если откажетесь, сеть будет работать только в открытом приложении.")
-                    Row(Modifier.fillMaxWidth().padding(top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        Checkbox(checked = forward, onCheckedChange = { forward = it })
-                        Text("Помогать пирам доставлять зашифрованные личные тексты")
-                    }
-                }
-            },
-            confirmButton = { TextButton(onClick = { decide(true) }) { Text("Разрешить") } },
-            dismissButton = { TextButton(onClick = { decide(false) }) { Text("Только в приложении") } },
-        )
+        if (!consent.backgroundAllowed) {
+            ChatForegroundService.stop(activity)
+            return@LaunchedEffect
+        }
+        if (!ChatForegroundService.active) ChatForegroundService.start(activity)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(activity, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED &&
+            consent.shouldRequestNotifications()) {
+            notifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
     }
 }
 

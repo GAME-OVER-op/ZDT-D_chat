@@ -13,9 +13,17 @@ import androidx.core.app.NotificationCompat
 import com.zdtd.chat.MainActivity
 import com.zdtd.chat.R
 import com.zdtd.chat.ZdtChatApp
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 
 /** Держит процесс чата в памяти, пока приложение свёрнуто. */
 class ChatForegroundService : Service() {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -23,15 +31,22 @@ class ChatForegroundService : Service() {
         super.onCreate()
         createChannel()
         try {
-            startForeground(NOTIFICATION_ID, buildNotification())
+            val state = (application as ZdtChatApp).networkState
+            val manager = getSystemService(NotificationManager::class.java)
+            startForeground(NOTIFICATION_ID, buildNotification(state?.value?.onlineCount ?: 0))
             active = true
+            if (state != null && manager != null) scope.launch {
+                state.map { it.onlineCount }.distinctUntilChanged().collect { count ->
+                    manager.notify(NOTIFICATION_ID, buildNotification(count))
+                }
+            }
         } catch (_: Throwable) {
             stopSelf()
         }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (NetworkConsent(this).background != BackgroundChoice.KEEP_ON) {
+        if (!NetworkConsent(this).backgroundAllowed) {
             stopSelf()
             return START_NOT_STICKY
         }
@@ -48,6 +63,7 @@ class ChatForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        scope.cancel()
         if (active) {
             active = false
             ZdtChatApp.pauseBackgroundRuntime(applicationContext)
@@ -64,7 +80,7 @@ class ChatForegroundService : Service() {
         )
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(peerCount: Int): Notification {
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val openIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
         val stopIntent = PendingIntent.getService(
@@ -73,10 +89,11 @@ class ChatForegroundService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("ZDT Чат")
-            .setContentText("Общий чат подключён автоматически")
+            .setContentText("Подключенные пиры: $peerCount")
             .setContentIntent(openIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Отключиться", stopIntent)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setSilent(true)
             .build()
     }
