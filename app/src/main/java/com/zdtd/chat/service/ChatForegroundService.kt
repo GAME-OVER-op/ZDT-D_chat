@@ -33,11 +33,12 @@ class ChatForegroundService : Service() {
         try {
             val state = (application as ZdtChatApp).networkState
             val manager = getSystemService(NotificationManager::class.java)
-            startForeground(NOTIFICATION_ID, buildNotification(state?.value?.onlineCount ?: 0))
+            val initial = state?.value
+            startForeground(NOTIFICATION_ID, buildNotification(initial?.onlineCount ?: 0, initial?.pollingPeers == true))
             active = true
             if (state != null && manager != null) scope.launch {
-                state.map { it.onlineCount }.distinctUntilChanged().collect { count ->
-                    manager.notify(NOTIFICATION_ID, buildNotification(count))
+                state.map { it.onlineCount to it.pollingPeers }.distinctUntilChanged().collect { (count, polling) ->
+                    runCatching { manager.notify(NOTIFICATION_ID, buildNotification(count, polling)) }
                 }
             }
         } catch (_: Throwable) {
@@ -51,7 +52,8 @@ class ChatForegroundService : Service() {
             return START_NOT_STICKY
         }
         if (intent?.action == ACTION_STOP) {
-            ZdtChatApp.stopChat(this)
+            ChatSettings(this).setBackground(false)
+            stopSelf()
             return START_NOT_STICKY
         }
         return START_NOT_STICKY
@@ -76,11 +78,11 @@ class ChatForegroundService : Service() {
         val manager = getSystemService(NotificationManager::class.java) ?: return
         if (manager.getNotificationChannel(CHANNEL_ID) != null) return
         manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "ZDT Чат", NotificationManager.IMPORTANCE_LOW)
+            NotificationChannel(CHANNEL_ID, "Фоновая работа", NotificationManager.IMPORTANCE_LOW)
         )
     }
 
-    private fun buildNotification(peerCount: Int): Notification {
+    private fun buildNotification(peerCount: Int, polling: Boolean): Notification {
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         val openIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
         val stopIntent = PendingIntent.getService(
@@ -89,9 +91,9 @@ class ChatForegroundService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notification)
             .setContentTitle("ZDT Чат")
-            .setContentText("Подключенные пиры: $peerCount")
+            .setContentText(if (peerCount == 0 && polling) "Подключённые пиры: 0 · Поиск" else "Подключённые пиры: $peerCount")
             .setContentIntent(openIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Отключиться", stopIntent)
+            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Выключить фон", stopIntent)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setSilent(true)

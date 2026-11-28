@@ -469,6 +469,29 @@ object YggCryptoEngine {
     fun generateFreshMnemonic12(): List<String> =
         mnemonic12FromEntropy(ByteArray(16).apply { secureRandom.nextBytes(this) })
 
+    /** Checks the English BIP39 dictionary and the four checksum bits of a 12-word phrase. */
+    fun isValidMnemonic12(words: List<String>): Boolean {
+        if (words.size != 12) return false
+        val entropy = ByteArray(16)
+        var checksum = 0
+        try {
+            for ((wordIndex, word) in words.withIndex()) {
+                val index = mnemonicWordList.binarySearch(word)
+                if (index < 0) return false
+                for (bit in 0 until 11) {
+                    val position = wordIndex * 11 + bit
+                    if (position == 128) break
+                    val mask = ((index ushr (10 - bit)) and 1) shl (7 - position % 8)
+                    entropy[position / 8] = (entropy[position / 8].toInt() or mask).toByte()
+                }
+                if (wordIndex == 11) checksum = index and 0x0f
+            }
+            return checksum == ((sha256Bytes(entropy)[0].toInt() ushr 4) and 0x0f)
+        } finally {
+            entropy.fill(0)
+        }
+    }
+
     internal fun mnemonic12FromEntropy(entropy: ByteArray): List<String> {
         require(entropy.size == 16)
         val bits = entropy + MessageDigest.getInstance("SHA-256").digest(entropy)[0]

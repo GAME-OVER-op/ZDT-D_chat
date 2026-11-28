@@ -504,7 +504,7 @@ private fun ChatHeader(
         title = {
             Row(modifier = if (onPeerProfile == null) Modifier else Modifier.clickable(onClickLabel = "Профиль собеседника", onClick = onPeerProfile),
                 verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                if (isPrivate) Avatar(conversation?.avatarBase64.orEmpty(), title, ZdtPalette.BrandBlue, 34.dp)
+                if (isPrivate || isRoom) Avatar(conversation?.avatarBase64.orEmpty(), title, ZdtPalette.BrandBlue, 34.dp)
                 Column {
                     Text(
                         text = title,
@@ -580,7 +580,9 @@ internal fun MessageCard(
     val bubbleWidth = if (image == null) maxBubbleWidth else {
         // Превью определяет ширину пузырька. Для очень узкого фото оставляем место времени или аватару.
         val imageWidth = PhotoPreviewMaxHeight * (image.width.toFloat() / image.height)
-        val metadataWidth = if (outgoing) 92.dp else 132.dp
+        val metadataWidth = if (outgoing) {
+            if (message.delivery in setOf("SENDING", "WAIT_ACK", "SENT", "FAILED")) 148.dp else 92.dp
+        } else 132.dp
         minOf(maxBubbleWidth, maxOf(metadataWidth, imageWidth + BubbleHorizontalPadding * 2))
     }
     val shape = RoundedCornerShape(
@@ -645,6 +647,7 @@ internal fun MessageCard(
                     videoSession = inlineVideoSession,
                     onPlay = { onPlayVideo(attachment.id) },
                 )
+                if (attachment.warning.isBlank()) AttachmentTransferStatus(attachment, outgoing, message.delivery, accent)
             }
 
             val reactions = message.reactions.groupBy { it.emoji }
@@ -756,17 +759,14 @@ private fun AttachmentPreview(
     }
     Box(
         Modifier.fillMaxWidth().height(168.dp).clip(RoundedCornerShape(14.dp))
-            .background(MaterialTheme.colorScheme.surfaceContainerLow).clickable(onClick = onOpen),
+            .background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .then(if (attachment.localPath.isNotBlank()) Modifier.clickable(onClick = onOpen) else Modifier),
         contentAlignment = Alignment.Center,
     ) {
         Column(Modifier.padding(12.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Icon(Icons.Filled.Image, null, tint = accent)
             Text(attachment.name, style = MaterialTheme.typography.labelLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            if (attachment.chunksTotal > 0 && attachment.chunksReceived < attachment.chunksTotal) {
-                val fraction = (attachment.chunksReceived.toFloat() / attachment.chunksTotal).coerceIn(0f, 1f)
-                LinearProgressIndicator(progress = { fraction }, color = accent, modifier = Modifier.fillMaxWidth())
-                Text("Получено ${attachment.chunksReceived} из ${attachment.chunksTotal}", style = MaterialTheme.typography.labelSmall)
-            } else {
+            if (attachment.localPath.isNotBlank()) {
                 Text("Открыть фото", style = MaterialTheme.typography.labelSmall)
             }
         }
@@ -776,7 +776,7 @@ private fun AttachmentPreview(
 @Composable
 private fun AttachmentFileCard(attachment: ChatAttachment, accent: Color, onOpen: () -> Unit) {
     OutlinedCard(
-        modifier = Modifier.fillMaxWidth().clickable(onClick = onOpen),
+        modifier = Modifier.fillMaxWidth().then(if (attachment.localPath.isNotBlank()) Modifier.clickable(onClick = onOpen) else Modifier),
         shape = RoundedCornerShape(14.dp),
         border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
         colors = CardDefaults.outlinedCardColors(containerColor = ZdtPalette.Surface),
@@ -813,26 +813,26 @@ private fun AttachmentFileCard(attachment: ChatAttachment, accent: Color, onOpen
                     color = ZdtPalette.TextSecondary,
                     style = MaterialTheme.typography.labelSmall,
                 )
-                if (attachment.chunksReceived < attachment.chunksTotal) {
-                    Spacer(Modifier.height(8.dp))
-                    val fraction = if (attachment.chunksTotal <= 0) {
-                        0f
-                    } else {
-                        (attachment.chunksReceived.toFloat() / attachment.chunksTotal.toFloat()).coerceIn(0f, 1f)
-                    }
-                    LinearProgressIndicator(
-                        progress = { fraction },
-                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
-                        color = accent,
-                        trackColor = ZdtPalette.Border,
-                    )
-                    Text(
-                        text = "Получено ${attachment.chunksReceived} из ${attachment.chunksTotal}",
-                        color = ZdtPalette.TextMuted,
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                }
             }
+        }
+    }
+}
+
+@Composable
+private fun AttachmentTransferStatus(attachment: ChatAttachment, outgoing: Boolean, delivery: String, accent: Color) {
+    val transferring = if (outgoing) delivery == "SENDING" else attachment.localPath.isEmpty() && attachment.chunksTotal > 0
+    if (transferring) {
+        val total = attachment.chunksTotal.coerceAtLeast(1)
+        val parts = attachment.chunksReceived.coerceIn(0, total)
+        LinearProgressIndicator(
+            progress = { parts.toFloat() / total }, color = accent,
+            modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+        )
+        Text("${if (outgoing) "Отправка" else "Получение"} · ${parts * 100 / total}%", style = MaterialTheme.typography.labelSmall)
+    } else if (outgoing) {
+        when (delivery) {
+            "FAILED" -> Text("Не удалось отправить вложение", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+            "SENT" -> Text("Доставка не подтверждена", style = MaterialTheme.typography.labelSmall)
         }
     }
 }

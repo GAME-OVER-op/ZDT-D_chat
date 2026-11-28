@@ -7,6 +7,7 @@ import com.zdtd.chat.core.AutoConfig
 import com.zdtd.chat.core.ChatFrame
 import com.zdtd.chat.core.ChatProtocol
 import com.zdtd.chat.core.ChatTransport
+import com.zdtd.chat.core.DirectAttachmentTransport
 import com.zdtd.chat.core.IncomingFrame
 import com.zdtd.chat.core.TransportStatus
 import com.zdtd.chat.core.CommunityRoutes
@@ -35,10 +36,10 @@ import java.util.concurrent.atomic.AtomicBoolean
  * Транспорт поверх реального ядра Yggdrasil: один оверлейный узел на
  * AutoConfig.PROFILE_ID, вся конфигурация берётся из AutoConfig.
  */
-class YggMeshTransport(
+internal class YggMeshTransport(
     private val mnemonic: List<String>,
     private val filesDir: File
-) : ChatTransport, OverlayDiscovery {
+) : ChatTransport, OverlayDiscovery, DirectAttachmentTransport {
     override val name = "YGG"
 
     private val _incoming = MutableSharedFlow<IncomingFrame>(
@@ -58,6 +59,15 @@ class YggMeshTransport(
         routes.remove(author)
         if (routes.size >= MAX_TRACKED_SENDERS) routes.remove(routes.keys.first())
         routes[author] = Route(node, seenAt)
+    }
+
+    override suspend fun hasAttachmentRoute(peer: String): Boolean {
+        if (!running || !_status.value.available) return false
+        val now = System.currentTimeMillis()
+        val route = synchronized(this) { routes[peer]?.takeIf { now - it.at <= CommunityRoutes.RECONNECT_TTL } } ?: return false
+        return withContext(Dispatchers.IO) {
+            runCatching { YggNativeCoreBridge.hasOverlayRoute(AutoConfig.PROFILE_ID, route.node) == true }.getOrDefault(false)
+        }
     }
 
     @Synchronized private fun targets(frame: ChatFrame): List<String> {
@@ -152,18 +162,15 @@ class YggMeshTransport(
                 continue
             }
             val raw = result.rawJson
-            val payloadBase64 = runCatching {
-                JSONObject(raw).optString("payloadBase64", "")
-            }.getOrDefault("")
+            val packet = runCatching { JSONObject(raw) }.getOrNull()
+            val payloadBase64 = packet?.optString("payloadBase64", "").orEmpty()
             if (payloadBase64.isBlank()) {
-                // {"ok":true,"timeout":true} или битый ответ — не крутим JNI впустую.
-                delay(AutoConfig.POLL_TIMEOUT_MS.toLong())
+                // A normal timeout already blocked in JNI. Sleeping again lets a burst fill the native RX queue.
+                if (packet?.optBoolean("timeout") != true) delay(AutoConfig.POLL_TIMEOUT_MS.toLong())
                 continue
             }
 
-            val sender = runCatching {
-                JSONObject(raw).optString("senderPubKeyHex", "")
-            }.getOrDefault("").trim().lowercase()
+            val sender = packet?.optString("senderPubKeyHex", "").orEmpty().trim().lowercase()
             if (sender.isBlank() || sender == selfKey) continue
 
             val payload = decodeBase64(payloadBase64) ?: continue

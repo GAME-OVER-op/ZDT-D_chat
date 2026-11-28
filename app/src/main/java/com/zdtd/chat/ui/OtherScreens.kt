@@ -37,24 +37,23 @@ import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
-import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TextField
+import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -65,13 +64,11 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -584,7 +581,6 @@ private fun ReadOnlyParam(label: String, value: String) {
 }
 
 /** Экран профиля: имя, статус, аватар, живой предпросмотр и сохранение. */
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProfileScreen(
     state: ChatUiState,
@@ -598,6 +594,11 @@ fun ProfileScreen(
     val draftName = name.trim()
     val draftStatus = status.trim()
     val dirty = draftName != state.me.displayName || draftStatus != state.me.statusText
+    val fieldColors = TextFieldDefaults.colors(
+        focusedContainerColor = Color.Transparent,
+        unfocusedContainerColor = Color.Transparent,
+        unfocusedIndicatorColor = ZdtPalette.Divider,
+    )
 
     // Смена аватара не сбрасывает несохранённое имя и статус.
     LaunchedEffect(state.me.displayName, state.me.statusText) {
@@ -619,102 +620,71 @@ fun ProfileScreen(
         modifier = modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background)
-            .verticalScroll(rememberScrollState())
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp),
+            .verticalScroll(rememberScrollState()),
     ) {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            shape = MaterialTheme.shapes.extraLarge,
-            colors = CardDefaults.cardColors(
-                containerColor = colors.surfaceContainerLow,
-                contentColor = ZdtPalette.TextPrimary,
-            ),
-            border = BorderStroke(1.dp, colors.primary.copy(alpha = 0.24f)),
+        Row(
+            modifier = Modifier.fillMaxWidth().background(colors.surfaceContainerLow).padding(20.dp),
+            horizontalArrangement = Arrangement.spacedBy(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Column(
-                modifier = Modifier.fillMaxWidth()
-                    .background(Brush.verticalGradient(listOf(colors.primary.copy(alpha = 0.13f), Color.Transparent)))
-                    .padding(20.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                Box(modifier = Modifier.size(108.dp)) {
-                    Avatar(
-                        base64 = state.me.avatarBase64,
-                        name = name.ifEmpty { state.me.displayName },
-                        accent = ZdtPalette.BrandRed,
-                        size = 108.dp,
-                    )
-                    SmallCameraButton(onClick = onPickAvatar, modifier = Modifier.align(Alignment.BottomEnd))
-                }
-                Spacer(Modifier.height(12.dp))
-                Text(draftName.ifEmpty { "Пользователь" }, style = MaterialTheme.typography.headlineSmall,
-                    fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Box(modifier = Modifier.size(84.dp)) {
+                Avatar(state.me.avatarBase64, draftName.ifEmpty { state.me.displayName }, ZdtPalette.BrandRed, 84.dp)
+                SmallCameraButton(onClick = onPickAvatar, modifier = Modifier.align(Alignment.BottomEnd))
+            }
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    draftName.ifEmpty { "Пользователь" }, style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis,
+                )
                 if (draftStatus.isNotEmpty()) {
-                    Text(draftStatus, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
-                        textAlign = TextAlign.Center, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        draftStatus, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
+                        maxLines = 3, overflow = TextOverflow.Ellipsis,
+                    )
                 }
-                Spacer(Modifier.height(10.dp))
                 RoleChip(label = state.self.role.label, accent = state.self.role.color())
             }
         }
-
-        OutlinedTextField(
-            value = name,
-            onValueChange = { name = it.take(40) },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Имя") },
-            singleLine = true,
-            shape = RoundedCornerShape(16.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = ZdtPalette.TextPrimary,
-                unfocusedTextColor = ZdtPalette.TextPrimary,
-                cursorColor = ZdtPalette.BrandRed,
-                focusedBorderColor = ZdtPalette.BrandRed,
-                unfocusedBorderColor = ZdtPalette.Border,
-                focusedContainerColor = ZdtPalette.SurfaceAlt,
-                unfocusedContainerColor = ZdtPalette.SurfaceAlt,
-            ),
-        )
-        OutlinedTextField(
-            value = status,
-            onValueChange = { status = it.take(120) },
-            modifier = Modifier.fillMaxWidth(),
-            label = { Text("Статус") },
-            singleLine = true,
-            shape = RoundedCornerShape(16.dp),
-            colors = OutlinedTextFieldDefaults.colors(
-                focusedTextColor = ZdtPalette.TextPrimary,
-                unfocusedTextColor = ZdtPalette.TextPrimary,
-                cursorColor = ZdtPalette.BrandRed,
-                focusedBorderColor = ZdtPalette.BrandRed,
-                unfocusedBorderColor = ZdtPalette.Border,
-                focusedContainerColor = ZdtPalette.SurfaceAlt,
-                unfocusedContainerColor = ZdtPalette.SurfaceAlt,
-            ),
-        )
-
-        Button(
-            onClick = { onSave(draftName, draftStatus, state.me.avatarBase64) },
-            enabled = draftName.isNotEmpty() && dirty,
-            modifier = Modifier.fillMaxWidth(),
+        HorizontalDivider(color = ZdtPalette.Divider)
+        Column(
+            Modifier.fillMaxWidth().background(colors.surface).padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-            Spacer(Modifier.size(8.dp))
-            Text("Сохранить профиль")
-        }
-
-        Surface(shape = MaterialTheme.shapes.large, color = colors.surfaceContainerLow, modifier = Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("Как вас видят в чате", style = MaterialTheme.typography.titleMedium)
-                MessageCard(
-                    message = previewMessage,
-                    peerName = draftName.ifEmpty { "Пользователь" },
-                    avatarBase64 = state.me.avatarBase64,
-                )
+            TextField(
+                value = name,
+                onValueChange = { name = it.take(40) },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Имя") },
+                singleLine = true,
+                colors = fieldColors,
+            )
+            TextField(
+                value = status,
+                onValueChange = { status = it.take(120) },
+                modifier = Modifier.fillMaxWidth(),
+                label = { Text("Статус") },
+                singleLine = true,
+                colors = fieldColors,
+            )
+            Button(
+                onClick = { onSave(draftName, draftStatus, state.me.avatarBase64) },
+                enabled = draftName.isNotEmpty() && dirty,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.size(8.dp))
+                Text("Сохранить профиль")
             }
         }
-        NetworkRelaySettings()
+        HorizontalDivider(color = ZdtPalette.Divider)
+        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("Как вас видят в чате", style = MaterialTheme.typography.titleMedium)
+            MessageCard(
+                message = previewMessage,
+                peerName = draftName.ifEmpty { "Пользователь" },
+                avatarBase64 = state.me.avatarBase64,
+            )
+        }
     }
 }
 
@@ -757,8 +727,8 @@ fun SupportScreen(modifier: Modifier = Modifier) {
 
         MetricCard("Частые вопросы", Icons.Filled.Info, ZdtPalette.BrandBlue) {
             FaqItem(
-                "Почему нет настроек?",
-                "Параметры сети и роли подбираются автоматически. Вручную менять здесь нечего.",
+                "Как выбираются параметры подключения?",
+                "Основные параметры сети и роли подбираются автоматически.",
             )
             Spacer(Modifier.height(10.dp))
             FaqItem(
@@ -774,7 +744,7 @@ fun SupportScreen(modifier: Modifier = Modifier) {
 
         MetricCard("О чате", Icons.Filled.Info, ZdtPalette.Teal) {
             Text(
-                "Чат предназначен только для сообщества ZDT-D. Общий канал без сервера и без пользовательских настроек.",
+                "Чат предназначен для сообщества ZDT-D. Общий канал работает без сервера.",
                 color = ZdtPalette.TextSecondary,
                 style = MaterialTheme.typography.bodyMedium,
             )

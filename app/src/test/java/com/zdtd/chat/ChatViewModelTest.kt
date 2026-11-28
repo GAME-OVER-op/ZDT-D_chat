@@ -6,6 +6,10 @@ import com.zdtd.chat.core.ChatFrame
 import com.zdtd.chat.core.ChatContentCipher
 import com.zdtd.chat.core.ContactInvitation
 import com.zdtd.chat.core.ProtectedRoom
+import com.zdtd.chat.core.RoomAvatar
+import com.zdtd.chat.core.RoomMetadataChange
+import com.zdtd.chat.core.RoomMetadataField
+import com.zdtd.chat.core.RoomMetadataPacket
 import com.zdtd.chat.core.PrivateOutbox
 import com.zdtd.chat.core.OverlayDiscovery
 import com.zdtd.chat.core.ChatType
@@ -92,14 +96,69 @@ class ChatViewModelTest {
         runBlocking { transport.deliver(inbound("только в комнате")) }
         assertEquals(listOf("только в комнате"), vm.uiState.value.messages.map { it.text })
         assertTrue(vm.sendRoomText(room.id, "мой ответ"))
-        awaitSent(transport, "ROOM_MSG", 1)
-        val sent = transport.sent.single { it.type == "ROOM_MSG" }
+        val sent = awaitRoomFrame(transport) { frame ->
+            room.open(frame.fromKeyHex, checkNotNull(FieldCodec.decode(frame.text, 2))[1]) != null
+        }
         assertFalse(sent.text.contains("мой ответ"))
         assertEquals("мой ответ", room.open(sent.fromKeyHex, FieldCodec.decode(sent.text, 2)!![1]))
         assertTrue(vm.leaveRoom(room.id))
         runBlocking { transport.deliver(inbound("после выхода")) }
         assertTrue(vm.uiState.value.conversations.none { it.id == room.id })
         assertFalse(vm.sendRoomText(room.id, "ушёл"))
+    }
+
+    @Test
+    fun roomMetadataSurvivesRestartAndAnswersWithOriginalAuthor() {
+        writeIdentity()
+        val app = RuntimeEnvironment.getApplication()
+        val vm = ChatViewModel(app)
+        val transport = FakeTransport("LAN")
+        vm.attachTransports(listOf(transport))
+        val room = ProtectedRoom.create("Имя автора")
+        val authorWords = List(12) { "roomauthor$it" }
+        val author = signingKey(authorWords)
+        val otherWords = List(12) { "roomrecipient$it" }
+        val other = signingKey(otherWords)
+        fun frame(words: List<String>, body: String) = ChatProtocol.sign(ChatFrame("ROOM_MSG", AutoConfig.ROOM_ID,
+            ChatProtocol.newId(), signingKey(words), "", body, System.currentTimeMillis(), ""), seedFor(words))
+        val stamp = (System.currentTimeMillis() - AutoConfig.MAX_PAST_SKEW_MS - 1_000L).coerceAtLeast(1L)
+        val title = checkNotNull(RoomMetadataChange.sign(room.id, RoomMetadataField.NAME, stamp, author, "Старое общее имя", seedFor(authorWords)))
+        val packet = frame(authorWords, room.sealMetadataUpdate(author, "", title))
+
+        runBlocking { transport.deliver(packet) }
+        assertTrue(vm.uiState.value.conversations.none { it.id == room.id })
+        assertEquals(room.id, vm.joinRoom("Временное имя", room.invite()))
+        assertEquals("Временное имя", vm.uiState.value.conversations.single { it.id == room.id }.displayName)
+        runBlocking { transport.deliver(packet) }
+        val raster = RoomAvatar.pack(IntArray(RoomAvatar.SIDE * RoomAvatar.SIDE) { 0xff007711.toInt() })!!
+        assertTrue(vm.updateRoomMetadata(room.id, null, raster))
+        assertTrue(vm.uiState.value.conversations.single { it.id == room.id }.avatarBase64.isNotEmpty())
+
+        val reopened = ChatViewModel(app)
+        val secondTransport = FakeTransport("LAN")
+        reopened.attachTransports(listOf(secondTransport))
+        reopened.openConversation(room.id)
+        assertEquals("Старое общее имя", reopened.uiState.value.conversations.single { it.id == room.id }.displayName)
+        assertTrue(reopened.uiState.value.conversations.single { it.id == room.id }.avatarBase64.isNotEmpty())
+        assertTrue(reopened.uiState.value.messages.isEmpty())
+        runBlocking { secondTransport.deliver(frame(otherWords, room.sealMetadataQuery(other))) }
+        val replied = awaitRoomFrame(secondTransport) { reply ->
+            val payload = checkNotNull(FieldCodec.decode(reply.text, 2))[1]
+            val update = room.openMetadata(reply.fromKeyHex, reply.toKeyHex, payload) as? RoomMetadataPacket.Update
+            reply.toKeyHex == other && update?.change?.field == RoomMetadataField.NAME
+        }
+        val response = room.openMetadata(replied.fromKeyHex, other, checkNotNull(FieldCodec.decode(replied.text, 2))[1]) as RoomMetadataPacket.Update
+        assertEquals(author, response.change.revision.author)
+        assertEquals(stamp, response.change.revision.timestampMs)
+        assertTrue(reopened.updateRoomMetadata(room.id, "Моё новое имя", ""))
+        runBlocking { secondTransport.deliver(packet) }
+        assertEquals("Моё новое имя", reopened.uiState.value.conversations.single { it.id == room.id }.displayName)
+        assertEquals("", reopened.uiState.value.conversations.single { it.id == room.id }.avatarBase64)
+        assertTrue(reopened.leaveRoom(room.id))
+        assertEquals(room.id, reopened.joinRoom("Снова локальное", room.invite()))
+        assertEquals("Снова локальное", reopened.uiState.value.conversations.single { it.id == room.id }.displayName)
+        reopened.attachTransports(emptyList())
+        vm.attachTransports(emptyList())
     }
 
     @Test
@@ -499,7 +558,7 @@ class ChatViewModelTest {
         val middleApp = testDevice("forwardBob")
         val middle = ChatViewModel(middleApp)
         val recipient = ChatViewModel(testDevice("forwardCarol"))
-        com.zdtd.chat.service.NetworkConsent(middleApp).setRelay(true)
+        com.zdtd.chat.service.ChatSettings(middleApp).setRelay(true)
         val a = sender.self.publicKeyHex; val b = middle.self.publicKeyHex; val c = recipient.self.publicKeyHex
         val ta = FakeTransport("YGG"); val tb = FakeTransport("YGG"); val tc = FakeTransport("YGG")
         fun restricted(inbox: FakeTransport, neighbors: Map<String, FakeTransport>) = object : ChatTransport by inbox {
@@ -706,6 +765,37 @@ class ChatViewModelTest {
     }
 
     @Test
+    fun leavingCommunityStopsPublicTrafficButKeepsPrivateMessagesAndLocalHistory() = runBlocking {
+        val app = testDevice("subscription")
+        val vm = ChatViewModel(app)
+        val transport = FakeTransport("LAN")
+        vm.attachTransports(listOf(transport))
+        val settings = com.zdtd.chat.service.ChatSettings(app)
+        val words = List(12) { "communityPeer$it" }
+        val key = signingKey(words)
+        fun message(to: String, text: String): ChatFrame {
+            val body = if (to.isEmpty()) text else FieldCodec.encode(listOf(key, text))
+            return ChatProtocol.sign(ChatFrame("MSG", AutoConfig.ROOM_ID, ChatProtocol.newId(), key, to,
+                ChatContentCipher.seal(body), System.currentTimeMillis(), ""), seedFor(words))
+        }
+        transport.deliver(message("", "будет в истории"))
+        settings.setCommunity(false)
+        assertFalse(vm.uiState.value.communityJoined)
+        assertFalse(vm.uiState.value.conversations.any { it.id == "general" })
+        assertFalse(vm.openNotificationChat("general"))
+        vm.sendText("не отправляется")
+        transport.deliver(message("", "пропущено"))
+        transport.deliver(message(vm.self.publicKeyHex, "получено лично"))
+        assertEquals("получено лично", vm.uiState.value.conversations.single { it.id == key }.lastText)
+        assertFalse(transport.sent.any { it.type == "MSG" })
+        settings.setCommunity(true)
+        assertTrue(vm.uiState.value.messages.any { it.text == "будет в истории" })
+        assertFalse(vm.uiState.value.messages.any { it.text in setOf("пропущено", "не отправляется") })
+        vm.attachTransports(emptyList())
+        assertEquals(0, vm.uiState.value.onlineCount)
+    }
+
+    @Test
     fun peerWithImportedKeyRepliesWithProofButDoesNotConfirmItself() {
         writeIdentity()
         val vm = ChatViewModel(RuntimeEnvironment.getApplication())
@@ -818,6 +908,43 @@ class ChatViewModelTest {
         assertTrue(stored.localPath.isBlank())
     }
 
+    @Test fun privateInlineFileFallsBackAndNeedsAReceiptFromTheRecipient() {
+        val sender = ChatViewModel(testDevice("fileSender"))
+        val receiverApp = testDevice("fileReceiver")
+        val receiver = ChatViewModel(receiverApp)
+        val broker = FakeTransport("MQTT", acceptFiles = false)
+        val alternate = FakeTransport("LAN")
+        val inbound = FakeTransport("RECEIVER")
+        sender.attachTransports(listOf(alternate, broker))
+        receiver.attachTransports(listOf(inbound))
+        sender.openConversation(receiver.self.publicKeyHex)
+        receiver.openConversation(sender.self.publicKeyHex)
+
+        val payload = ByteArray(18_000) { it.toByte() }
+        val source = File(receiverApp.cacheDir, "inline-file.bin").apply { writeBytes(payload) }
+        sender.sendFile(android.net.Uri.fromFile(source), receiver.self.publicKeyHex)
+        awaitSent(alternate, "FILE", 1)
+        val data = alternate.sent.single { it.type == "FILE" }
+        assertEquals(data, broker.sent.single { it.type == "FILE" })
+        val outgoing = sender.uiState.value.messages.single { it.attachment != null }
+        assertEquals(1, outgoing.attachment?.chunksTotal)
+        assertFalse(outgoing.delivery == "DELIVERED")
+
+        runBlocking { inbound.deliver(data) }
+        val stored = receiver.uiState.value.messages.single { it.attachment != null }.attachment!!
+        org.junit.Assert.assertArrayEquals(payload, File(stored.localPath).readBytes())
+        assertFalse(File(File(receiverApp.cacheDir, "attachment-parts"), stored.id).exists())
+        awaitSent(inbound, "FILE", 1)
+        val receipt = inbound.sent.single { it.type == "FILE" }
+        val stranger = List(12) { "fileStranger$it" }
+        val forged = ChatProtocol.sign(receipt.copy(fromKeyHex = signingKey(stranger)), seedFor(stranger))
+        runBlocking { alternate.deliver(forged) }
+        assertFalse(sender.uiState.value.messages.single { it.id == outgoing.id }.delivery == "DELIVERED")
+
+        runBlocking { alternate.deliver(receipt) }
+        awaitDelivery(sender, outgoing.id, "DELIVERED")
+    }
+
     @Test fun qrCanConfigureOnlyItsFirstRecipientAndStillNeedsProof() {
         writeIdentity()
         val vm = ChatViewModel(RuntimeEnvironment.getApplication())
@@ -847,6 +974,15 @@ class ChatViewModelTest {
         assertEquals(count, transport.sent.count { it.type == type })
     }
 
+    private fun awaitRoomFrame(transport: FakeTransport, predicate: (ChatFrame) -> Boolean): ChatFrame {
+        val deadline = System.currentTimeMillis() + 4000L
+        do {
+            transport.sent.firstOrNull { it.type == "ROOM_MSG" && predicate(it) }?.let { return it }
+            Thread.sleep(50)
+        } while (System.currentTimeMillis() < deadline)
+        error("Ожидаемый кадр комнаты не отправлен")
+    }
+
     private fun awaitDelivery(vm: ChatViewModel, id: String, expected: String, timeoutMs: Long = 3000L) {
         val deadline = System.currentTimeMillis() + timeoutMs
         while (System.currentTimeMillis() < deadline) {
@@ -871,7 +1007,7 @@ class ChatViewModelTest {
     private fun signingKey(words: List<String>): String =
         Ed25519.publicKeyFromSeed(seedFor(words)).joinToString("") { "%02x".format(it) }
 
-    private class FakeTransport(override val name: String) : ChatTransport {
+    private class FakeTransport(override val name: String, private val acceptFiles: Boolean = true) : ChatTransport {
         private val incomingFrames = Channel<Pair<IncomingFrame, CompletableDeferred<Unit>>>(Channel.BUFFERED)
         private val statusFlow = MutableStateFlow(TransportStatus(name, true, "тест"))
 
@@ -897,7 +1033,7 @@ class ChatViewModelTest {
 
         override suspend fun send(frame: ChatFrame): Boolean {
             sent.add(frame)
-            return true
+            return frame.type != "FILE" || acceptFiles
         }
 
         suspend fun deliver(frame: ChatFrame) {

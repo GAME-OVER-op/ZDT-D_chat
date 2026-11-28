@@ -15,9 +15,9 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.AlertDialog
@@ -45,6 +45,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.LayoutDirection
 import com.zdtd.chat.ChatUiState
+import com.zdtd.chat.ChatViewModel
 import com.zdtd.chat.core.ChatAttachment
 import com.zdtd.chat.core.AttachmentKind
 import com.zdtd.chat.core.MediaGuard
@@ -56,8 +57,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private const val PROFILE_ROUTE = "profile"
+private const val SETTINGS_ROUTE = "settings"
+private const val ACCOUNT_TRANSFER_ROUTE = "account-transfer"
 
-/** Список чатов — единственный корневой экран; диалог и профиль открываются поверх него. */
+/** Список чатов — корневой экран; диалоги, профиль и настройки открываются поверх него. */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
 fun MessengerApp(
@@ -92,6 +95,9 @@ fun MessengerApp(
     onClearChat: ((String) -> Boolean)? = null,
     onRepairContact: (String) -> String? = { null },
     onResolveRepair: (String, Boolean) -> Unit = { _, _ -> },
+    vm: ChatViewModel? = null,
+    requestedConversationId: String? = null,
+    onConversationRequestHandled: () -> Unit = {},
 ) {
     var showContact by rememberSaveable { mutableStateOf(false) }
     var showPeers by rememberSaveable { mutableStateOf(false) }
@@ -103,7 +109,7 @@ fun MessengerApp(
     var profilePhotoError by remember { mutableStateOf(false) }
     var dialogId by rememberSaveable { mutableStateOf(conversationId.takeUnless { it == "general" }) }
     var viewerAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
-    val tabState = rememberSaveableStateHolder()
+    val screenState = rememberSaveableStateHolder()
     val context = LocalContext.current
     val focus = LocalFocusManager.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -133,49 +139,93 @@ fun MessengerApp(
         }
     }
 
-    val openChat: (String) -> Unit = { id ->
-        clearInputFocus()
-        showPeers = false
-        onOpenConversation(id)
-        dialogId = id
+    fun navigateToChat(id: String, selectConversation: Boolean = true) {
+        if (id != "general" || state.communityJoined) {
+            clearInputFocus()
+            showPeers = false
+            if (selectConversation) onOpenConversation(id)
+            dialogId = id
+        }
     }
+    val openChat: (String) -> Unit = { navigateToChat(it) }
     val closeChat: () -> Unit = {
         clearInputFocus()
         showPeers = false
-        if (dialogId != PROFILE_ROUTE) onCloseConversation()
+        if (dialogId.isConversationRoute()) onCloseConversation()
         dialogId = null
     }
     val showProfile: () -> Unit = {
         clearInputFocus()
-        if (dialogId != null) onCloseConversation()
+        if (dialogId.isConversationRoute()) onCloseConversation()
         dialogId = PROFILE_ROUTE
     }
     val showCode: () -> Unit = {
         clearInputFocus()
         showContact = true
     }
+    val navigateBack: () -> Unit = {
+        if (dialogId == ACCOUNT_TRANSFER_ROUTE) {
+            clearInputFocus()
+            dialogId = SETTINGS_ROUTE
+        } else {
+            closeChat()
+        }
+    }
+
+    val visibleDialogId = dialogId.takeUnless { it == "general" && !state.communityJoined }
 
     // При восстановлении Activity открытая беседа должна соответствовать фильтру ViewModel.
     LaunchedEffect(Unit) {
-        dialogId?.takeIf { it != PROFILE_ROUTE && it != state.activeConversationId }?.let(onOpenConversation)
+        if (requestedConversationId == null) {
+            visibleDialogId?.takeIf { it.isConversationRoute() && it != state.activeConversationId }?.let(onOpenConversation)
+        }
     }
-    BackHandler(enabled = dialogId != null) { closeChat() }
+    LaunchedEffect(state.communityJoined) {
+        if (!state.communityJoined && dialogId == "general") closeChat()
+    }
+    LaunchedEffect(requestedConversationId) {
+        val id = requestedConversationId ?: return@LaunchedEffect
+        if (id.isConversationRoute() && (id != "general" || state.communityJoined)) {
+            showContact = false
+            contactCode = ""
+            roomSetup = false
+            roomSettings = null
+            roomQr = null
+            viewerAttachment = null
+            navigateToChat(id, selectConversation = state.activeConversationId != id)
+        }
+        onConversationRequestHandled()
+    }
+    BackHandler(enabled = visibleDialogId != null, onBack = navigateBack)
 
     val background = MaterialTheme.colorScheme.background
     AnimatedContent(
-        targetState = dialogId,
+        targetState = visibleDialogId,
         modifier = modifier.fillMaxSize().background(background).clipToBounds(),
-        transitionSpec = { dialogMotion(opening = targetState != null, direction = direction) },
+        transitionSpec = { dialogMotion(opening = targetState.routeDepth() >= initialState.routeDepth(), direction = direction) },
         label = "dialog-transition",
     ) { routeId ->
-        val foreground = routeId == dialogId
+        val foreground = routeId == visibleDialogId
         if (routeId == PROFILE_ROUTE) {
             Box(Modifier.fillMaxSize().navigationInteraction(foreground).background(background).navigationBarsPadding().imePadding()) {
-                TabScreen("Профиль", onBack = closeChat) {
+                ProfilePage(onBack = navigateBack) {
                     ProfileScreen(state = state, onSave = onSaveProfile, onPickAvatar = { avatarPicker.launch("image/*") })
                 }
             }
-        } else if (routeId != null) {
+        } else if (routeId == SETTINGS_ROUTE && vm != null) {
+            Box(Modifier.fillMaxSize().navigationInteraction(foreground).background(background)) {
+                screenState.SaveableStateProvider(SETTINGS_ROUTE) {
+                    SettingsScreen(vm = vm, onBack = navigateBack, onTransfer = {
+                        clearInputFocus()
+                        dialogId = ACCOUNT_TRANSFER_ROUTE
+                    })
+                }
+            }
+        } else if (routeId == ACCOUNT_TRANSFER_ROUTE && vm != null) {
+            Box(Modifier.fillMaxSize().navigationInteraction(foreground).background(background)) {
+                AccountTransferScreen(vm = vm, onBack = navigateBack)
+            }
+        } else if (routeId != null && routeId.isConversationRoute() && (routeId != "general" || state.communityJoined)) {
             val snapshot = remember(routeId) { DialogSnapshot(state.forDialog(routeId)) }
             val dialogState = if (foreground && state.activeConversationId == routeId) state else snapshot.state
             SideEffect { if (foreground && state.activeConversationId == routeId) snapshot.state = state }
@@ -211,13 +261,15 @@ fun MessengerApp(
                     onCopyKey = onCopyConversationKey,
                 )
             }
-        } else {
-            tabState.SaveableStateProvider("chats") {
+        } else if (routeId == null) {
+            screenState.SaveableStateProvider("chats") {
                 ChatListScreen(
                     state = state, onOpenConversation = openChat, onProfileClick = showProfile, onQrClick = showCode,
                     modifier = Modifier.navigationInteraction(foreground).imePadding(),
                     onCreateRoom = { clearInputFocus(); roomSetup = true },
                     onClearChat = onClearChat,
+                    onSettingsClick = vm?.let { { clearInputFocus(); dialogId = SETTINGS_ROUTE } },
+                    interactive = foreground,
                 )
             }
         }
@@ -241,7 +293,7 @@ fun MessengerApp(
             confirmButton = { TextButton(onClick = { onResolveRepair(peer, true) }) { Text("Заменить ключ") } },
             dismissButton = { TextButton(onClick = { onResolveRepair(peer, false) }) { Text("Оставить прежний") } })
     }
-    if (showPeers && dialogId == "general") {
+    if (showPeers && visibleDialogId == "general") {
         PeerSheet(
             peers = state.onlinePeers.filterNot { it.isSelf },
             onDismiss = { showPeers = false },
@@ -261,6 +313,8 @@ fun MessengerApp(
             onDismiss = { roomSettings = null }, onShare = { onShareRoom(id) }, onCopy = { onCopyRoom(id) },
             onLeave = { onLeaveRoom(id).also { success -> if (success) { roomSettings = null; closeChat() } } },
             onQr = { roomSettings = null; roomQr = id },
+            room = vm?.let { state.conversations.firstOrNull { it.id == id } },
+            onSaveMetadata = { name, avatar -> vm?.updateRoomMetadata(id, name, avatar) == true },
         )
     }
     roomQr?.let { id ->
@@ -294,6 +348,15 @@ fun MessengerApp(
     }
 }
 
+private fun String?.isConversationRoute(): Boolean =
+    !isNullOrBlank() && this != PROFILE_ROUTE && this != SETTINGS_ROUTE && this != ACCOUNT_TRANSFER_ROUTE
+
+private fun String?.routeDepth(): Int = when (this) {
+    null -> 0
+    ACCOUNT_TRANSFER_ROUTE -> 2
+    else -> 1
+}
+
 // На выходе ViewModel уже может переключить историю на general. Уходящий экран оставляем
 // с последним кадром этого диалога, а не показываем пустой чат посреди анимации.
 private class DialogSnapshot(var state: ChatUiState)
@@ -301,19 +364,16 @@ private class DialogSnapshot(var state: ChatUiState)
 private fun ChatUiState.forDialog(id: String): ChatUiState =
     if (activeConversationId == id) this else copy(messages = messages.filter { it.conversationId == id })
 
-/** Единая шапка для корневых вкладок: убирает дублирование заголовков и «страничный» вид. */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
-private fun TabScreen(title: String, onBack: () -> Unit, content: @Composable () -> Unit) {
+private fun ProfilePage(onBack: () -> Unit, content: @Composable () -> Unit) {
     Column(Modifier.fillMaxSize()) {
         TopAppBar(
-            title = { Text(title, style = MaterialTheme.typography.titleLarge) },
+            title = { Text("Профиль", style = MaterialTheme.typography.titleLarge) },
             navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, "Назад к чатам") } },
-            colors = TopAppBarDefaults.topAppBarColors(
-                containerColor = ZdtPalette.Background,
-                titleContentColor = MaterialTheme.colorScheme.onSurface,
-            ),
+            colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surface),
         )
+        HorizontalDivider(color = ZdtPalette.Divider)
         Box(Modifier.fillMaxSize().weight(1f)) { content() }
     }
 }

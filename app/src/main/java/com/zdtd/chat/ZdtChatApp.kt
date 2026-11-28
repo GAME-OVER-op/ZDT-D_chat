@@ -18,7 +18,7 @@ class ZdtChatApp : Application(), ViewModelStoreOwner {
     /** Транспорты переживают пересоздание Activity: ядро не перезапускается при повороте. */
     @Volatile
     var chatTransports: List<ChatTransport>? = null
-    var chatVisible: Boolean = false
+    @Volatile var chatVisible: Boolean = false
     var pauseNetwork: (() -> Unit)? = null
     var networkState: StateFlow<ChatUiState>? = null
 

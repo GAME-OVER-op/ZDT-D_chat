@@ -406,6 +406,8 @@ class ChatStoreTest {
         assertEquals(listOf("general-wire"), store.framesForHistory(0L, 10))
         assertEquals(listOf("general-wire"), store.framesForHistory(0L, 10, "c"))
         assertEquals(listOf("general-wire", "to-b"), store.framesForHistory(0L, 10, "b"))
+        assertEquals(listOf("to-b"), store.framesForHistory(0L, 10, "b", includeGeneral = false))
+        assertTrue(store.framesForHistory(0L, 10, includeGeneral = false).isEmpty())
         store.close()
     }
 
@@ -431,6 +433,31 @@ class ChatStoreTest {
         assertEquals(2, updated?.chunksReceived)
         assertEquals("/tmp/photo.jpg", updated?.localPath)
         assertEquals("photo.jpg", updated?.name)
+        store.close()
+    }
+
+    @Test fun outgoingAttachmentProgressIsTransientAndOnlyFileReceiptConfirmsDelivery() {
+        val store = ChatStore(file)
+        val recipient = "ba".repeat(32)
+        val msg = message("file-send", 100L).copy(
+            outgoing = true, conversationId = recipient, delivery = "SENDING",
+            attachment = ChatAttachment("transfer-send", "video.mp4", "video/mp4", 28_000, 2),
+        )
+        assertTrue(store.addMessage(msg))
+        store.updateAttachmentSend(msg.id, 1)
+        assertEquals(1, store.findMessage(msg.id)?.attachment?.chunksReceived)
+        assertEquals(0, ChatStore(file).findMessage(msg.id)?.attachment?.chunksReceived)
+        assertEquals("FAILED", ChatStore(file).findMessage(msg.id)?.delivery)
+        store.updateAttachmentSend(msg.id, 2, "WAIT_ACK")
+        store.updateDelivery(msg.id, "DELIVERED") // Ordinary text ACK ignored.
+        store.updateAttachmentSend(msg.id, 0, "DELIVERED", confirmedBy = "dc".repeat(32))
+        assertEquals("WAIT_ACK", store.findMessage(msg.id)?.delivery)
+        assertEquals("SENT", ChatStore(file).findMessage(msg.id)?.delivery)
+        store.updateAttachmentSend(msg.id, 0, "DELIVERED", confirmedBy = recipient)
+        store.updateAttachmentSend(msg.id, 2, "SENT") // Sender completion cannot downgrade an early FILE receipt.
+        val reopened = ChatStore(file).findMessage(msg.id)
+        assertEquals("DELIVERED", reopened?.delivery)
+        assertEquals(2, reopened?.attachment?.chunksReceived)
         store.close()
     }
 

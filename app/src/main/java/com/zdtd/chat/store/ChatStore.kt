@@ -92,13 +92,17 @@ class ChatStore(private val storageFile: File) {
     fun addMessage(msg: ChatMessage): Boolean {
         if (PrivateOutbox.pending(msg) && messageList.count(PrivateOutbox::pending) >= PrivateOutbox.LIMIT) return false
         if (!rememberId(msg.id)) return false
+        val oldAttachment = msg.attachment?.id?.let(attachmentMap::get)
         messageList.add(msg)
         rememberAttachment(attachmentMap, msg.attachment)
         messageList.sortBy { it.timestampMs }
         trimHistory()
-        if (!save() && PrivateOutbox.pending(msg)) {
+        if (!save() && (PrivateOutbox.pending(msg) || msg.attachment != null)) {
             messageList.remove(msg)
             seenIds.remove(msg.id)
+            msg.attachment?.id?.let { id ->
+                if (oldAttachment == null) attachmentMap.remove(id) else attachmentMap[id] = oldAttachment
+            }
             publishMessages()
             return false
         }
@@ -113,6 +117,7 @@ class ChatStore(private val storageFile: File) {
     @Synchronized
     fun recordIncoming(message: ChatMessage, peer: ChatPeer): Boolean {
         val accepted = rememberId(message.id)
+        val oldAttachment = message.attachment?.id?.let(attachmentMap::get)
         val previous = peerMap[peer.publicKeyHex]
         val peerChanged = previous == null ||
             previous.cryptoId != peer.cryptoId ||
@@ -133,6 +138,9 @@ class ChatStore(private val storageFile: File) {
         if ((accepted || peerChanged) && !save() && accepted) {
             messageList.remove(message)
             seenIds.remove(message.id)
+            message.attachment?.id?.let { id ->
+                if (oldAttachment == null) attachmentMap.remove(id) else attachmentMap[id] = oldAttachment
+            }
             _counters.value = _counters.value.copy(received = _counters.value.received - 1L)
             publishPeers()
             publishMessages()
@@ -221,6 +229,7 @@ class ChatStore(private val storageFile: File) {
     fun updateDelivery(id: String, delivery: String) {
         val index = messageList.indexOfFirst { it.id == id }
         if (index < 0 || !messageList[index].outgoing || messageList[index].delivery == delivery) return
+        if (messageList[index].attachment != null) return // text ACK is not a completed FILE receipt
         if (messageList[index].delivery == "DELIVERED") return
         messageList[index] = messageList[index].copy(delivery = delivery)
         publishMessages()
@@ -253,10 +262,29 @@ class ChatStore(private val storageFile: File) {
         return true
     }
 
+    /** Live progress is transient; persisted delivery transitions survive a restart. */
+    @Synchronized
+    internal fun updateAttachmentSend(id: String, parts: Int, delivery: String? = null, confirmedBy: String? = null) {
+        val index = messageList.indexOfFirst { it.id == id && it.outgoing }
+        if (index == -1) return
+        val message = messageList[index]
+        val attachment = message.attachment ?: return
+        if (message.delivery == "DELIVERED") return
+        if (delivery == "DELIVERED" && (confirmedBy == null || confirmedBy != message.conversationId)) return
+        val progress = if (delivery == "DELIVERED") attachment.chunksTotal else parts.coerceIn(0, attachment.chunksTotal)
+        val updated = attachment.copy(chunksReceived = maxOf(attachment.chunksReceived, progress))
+        val next = message.copy(attachment = updated, delivery = delivery ?: message.delivery)
+        if (next == message) return
+        attachmentMap[attachment.id] = updated
+        messageList[index] = next
+        if (next.delivery != message.delivery) save()
+        publishMessages()
+    }
+
     /** Записать или обновить прогресс получения вложения по его transferId. */
     @Synchronized
-    fun recordAttachment(transferId: String, chunksReceived: Int, total: Int, localPath: String, warning: String = "") {
-        if (transferId.isBlank()) return
+    fun recordAttachment(transferId: String, chunksReceived: Int, total: Int, localPath: String, warning: String = "", persist: Boolean = true): Boolean {
+        if (transferId.isBlank()) return false
         val current = attachmentMap[transferId]
         val updated = ChatAttachment(
             id = transferId,
@@ -273,8 +301,8 @@ class ChatStore(private val storageFile: File) {
         // ВАЖНО: обновляем и само сообщение — иначе картинка останется с пустым localPath
         // и интерфейс не сможет её показать после сборки чанков.
         val index = messageList.indexOfFirst { it.attachment?.id == transferId }
-        if (index >= 0) {
-            val message = messageList[index]
+        val message = messageList.getOrNull(index)
+        if (message != null) {
             val base = message.attachment ?: updated
             messageList[index] = message.copy(
                 attachment = updated.copy(
@@ -287,9 +315,14 @@ class ChatStore(private val storageFile: File) {
                     warning = updated.warning.ifEmpty { base.warning },
                 )
             )
-            publishMessages()
         }
-        save()
+        if (persist && !save()) {
+            if (current == null) attachmentMap.remove(transferId) else attachmentMap[transferId] = current
+            if (message != null) messageList[index] = message
+            return false
+        }
+        if (message != null) publishMessages()
+        return true
     }
 
     /** Снимок всех известных вложений: и прогресс из A, и вложения из сообщений. */
@@ -427,12 +460,12 @@ class ChatStore(private val storageFile: File) {
      * у которых timestampMs >= [sinceMs], старые сначала, не больше [limit] штук.
      */
     @Synchronized
-    fun framesForHistory(sinceMs: Long, limit: Int, recipient: String = ""): List<String> {
+    fun framesForHistory(sinceMs: Long, limit: Int, recipient: String = "", includeGeneral: Boolean = true): List<String> {
         if (limit <= 0) return emptyList()
         return messageList.asSequence()
             .filter { (it.timestampMs >= sinceMs || it.revisionAt >= sinceMs) && (it.wire.isNotEmpty() || it.revisionWire.isNotEmpty()) }
             .filterNot { PrivateOutbox.pending(it) || it.delivery == "KEY_CHANGED" || it.delivery == "EXPIRED" }
-            .filter { it.conversationId == GENERAL_ID || (recipient.isNotEmpty() && it.outgoing && it.conversationId == recipient) }
+            .filter { (includeGeneral && it.conversationId == GENERAL_ID) || (recipient.isNotEmpty() && it.outgoing && it.conversationId == recipient) }
             .sortedBy { it.timestampMs }
             .flatMap { sequenceOf(it.wire, it.revisionWire).filter(String::isNotEmpty) }
             .take(limit)
@@ -587,7 +620,14 @@ class ChatStore(private val storageFile: File) {
                 revisionAt = p.getOrNull(14)?.toLongOrNull() ?: 0L,
                 revisionWire = p.getOrNull(15)?.let(::unb64).orEmpty(),
                 deleted = p.getOrNull(16) == "1",
-            )
+            ).let { message ->
+                if (!message.outgoing || message.attachment == null) message
+                else when (message.delivery) {
+                    "SENDING" -> message.copy(delivery = "FAILED")
+                    "WAIT_ACK" -> message.copy(delivery = "SENT")
+                    else -> message
+                }
+            }
         } catch (_: Throwable) {
             null
         }

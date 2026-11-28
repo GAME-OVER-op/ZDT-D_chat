@@ -14,6 +14,7 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.zdtd.chat.core.ChatRole
+import com.zdtd.chat.service.ChatThemeMode
 
 private val LocalChatDark = staticCompositionLocalOf { true }
 
@@ -111,6 +112,16 @@ private val ChatShapes = Shapes(
     large = RoundedCornerShape(24.dp),
     extraLarge = RoundedCornerShape(32.dp),
 )
+
+@Composable
+internal fun ZDTChatTheme(mode: ChatThemeMode, content: @Composable () -> Unit) {
+    val dark = when (mode) {
+        ChatThemeMode.SYSTEM -> isSystemInDarkTheme()
+        ChatThemeMode.LIGHT -> false
+        ChatThemeMode.DARK -> true
+    }
+    ZDTChatTheme(dark = dark, content = content)
+}
 
 @Composable
 fun ZDTChatTheme(dark: Boolean = isSystemInDarkTheme(), content: @Composable () -> Unit) {

@@ -12,7 +12,7 @@ enum class ChatRole(val label: String) {
 /** Вид вложения: картинка отображается в чате, остальное — файлом. */
 enum class AttachmentKind { IMAGE, VIDEO, FILE }
 
-/** Передаваемое вложение и локальный прогресс его получения. */
+/** Передаваемое вложение и прогресс: записанные части для входящих, принятые транспортом для исходящих. */
 data class ChatAttachment(
     val id: String,
     val name: String,

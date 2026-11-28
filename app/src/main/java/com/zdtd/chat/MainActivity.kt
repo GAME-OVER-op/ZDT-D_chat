@@ -12,13 +12,23 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.ui.platform.LocalContext
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import com.zdtd.chat.service.ChatNotifications
+import com.zdtd.chat.service.ChatSettings
+import com.zdtd.chat.service.ChatThemeMode
+import com.zdtd.chat.store.AccountIdentity
+import com.zdtd.chat.ui.AccountOnboardingScreen
 import com.zdtd.chat.ui.MaintainChatNetwork
 import com.zdtd.chat.ui.MessengerApp
 import com.zdtd.chat.ui.rememberCallEntry
@@ -26,13 +36,33 @@ import com.zdtd.chat.ui.theme.ZDTChatTheme
 import java.io.File
 
 class MainActivity : ComponentActivity() {
+    private var incomingChat by mutableStateOf<String?>(null)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        enableEdgeToEdge(statusBarStyle = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT))
+        readNotificationIntent(intent)
 
         val app = application as ZdtChatApp
         setContent {
-            ZDTChatTheme {
+            val prefs by remember(app) { ChatSettings(app).state }.collectAsState()
+            val dark = when (prefs.theme) {
+                ChatThemeMode.SYSTEM -> isSystemInDarkTheme()
+                ChatThemeMode.LIGHT -> false
+                ChatThemeMode.DARK -> true
+            }
+            LaunchedEffect(dark) {
+                val transparent = android.graphics.Color.TRANSPARENT
+                val status = if (dark) SystemBarStyle.dark(transparent) else SystemBarStyle.light(transparent, transparent)
+                val navigationScrim = if (dark) 0x80121419.toInt() else 0xE6FCFCFF.toInt()
+                val navigation = if (dark) SystemBarStyle.dark(navigationScrim) else SystemBarStyle.light(navigationScrim, 0x80121419.toInt())
+                enableEdgeToEdge(statusBarStyle = status, navigationBarStyle = navigation)
+            }
+            var identityReady by remember(app) { mutableStateOf(AccountIdentity(app).exists()) }
+            ZDTChatTheme(mode = prefs.theme) {
+                if (!identityReady) {
+                    AccountOnboardingScreen(onReady = { identityReady = true })
+                    return@ZDTChatTheme
+                }
                 val vm: ChatViewModel = viewModel(
                     viewModelStoreOwner = app,
                     factory = viewModelFactory { initializer { ChatViewModel(app) } },
@@ -40,13 +70,22 @@ class MainActivity : ComponentActivity() {
                 val state by vm.uiState.collectAsState()
                 val conversationId = state.activeConversationId
                 val context = LocalContext.current
+                var requestedConversation by remember(vm) { mutableStateOf<String?>(null) }
+                LaunchedEffect(incomingChat, vm) {
+                    val id = incomingChat ?: return@LaunchedEffect
+                    incomingChat = null
+                    if (vm.openNotificationChat(id)) requestedConversation = id
+                }
 
                 MaintainChatNetwork(this@MainActivity, app, vm)
 
                 val startCall = rememberCallEntry(vm)
                 MessengerApp(
                     state = state,
+                    vm = vm,
                     conversationId = conversationId,
+                    requestedConversationId = requestedConversation,
+                    onConversationRequestHandled = { requestedConversation = null },
                     onSendText = { vm.sendText(it) },
                     onSendPrivate = { peerKey, text -> vm.sendPrivateText(peerKey, text) },
                     onSendImage = { vm.sendImage(it, conversationId) },
@@ -94,6 +133,18 @@ class MainActivity : ComponentActivity() {
                     },
                 )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        readNotificationIntent(intent)
+    }
+
+    private fun readNotificationIntent(intent: Intent?) {
+        if (intent?.action == ChatNotifications.OPEN_CONVERSATION) {
+            incomingChat = intent.getStringExtra(ChatNotifications.EXTRA_CHAT)?.takeIf { it.length <= 80 }
+            intent.removeExtra(ChatNotifications.EXTRA_CHAT)
         }
     }
 
