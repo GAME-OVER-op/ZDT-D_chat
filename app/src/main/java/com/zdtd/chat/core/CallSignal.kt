@@ -13,8 +13,16 @@ internal data class CallIce(val mid: String, val index: Int, val value: String) 
             if (index !in 0..1 || mid.length > 32 || mid.any { !it.isLetterOrDigit() && it != '-' && it != '_' }) return null
             if (value.length !in 1..640 || value.any { it.code !in 32..126 }) return null
             val parts = value.split(' ')
-            if (!value.startsWith("candidate:") || parts.size < 8 || !parts[2].equals("udp", true) ||
+            if (!value.startsWith("candidate:") || parts.size < 8 ||
                 parts[5].toIntOrNull()?.let { it in 1..65_535 } != true || parts[6] != "typ" || parts[7] !in setOf("host", "srflx", "prflx")) return null
+            when (parts[2].lowercase()) {
+                "udp" -> Unit
+                "tcp" -> {
+                    val mode = parts.drop(8).chunked(2).singleOrNull { it.first() == "tcptype" }?.getOrNull(1)
+                    if (mode !in setOf("active", "passive", "so")) return null
+                }
+                else -> return null
+            }
             return CallIce(mid, index, value)
         }
     }
@@ -91,7 +99,7 @@ internal data class CallSignal(
         val tracks = lines.filter { it.startsWith("m=") }
         return tracks.size in 1..2 && tracks.any { it.startsWith("m=audio ") } && tracks.all { line ->
             val parts = line.split(' ', limit = 4)
-            parts.size == 4 && parts[0] in setOf("m=audio", "m=video") && parts[2] == "UDP/TLS/RTP/SAVPF"
+            parts.size == 4 && parts[0] in setOf("m=audio", "m=video") && parts[2] in setOf("UDP/TLS/RTP/SAVPF", "TCP/TLS/RTP/SAVPF")
         } && (group || tracks.none { it.startsWith("m=video ") })
     }
 }

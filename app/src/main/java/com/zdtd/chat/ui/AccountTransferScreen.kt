@@ -14,8 +14,9 @@ import android.view.inputmethod.EditorInfo
 import android.widget.EditText
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.LocalActivity
-import androidx.compose.foundation.background
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -25,12 +26,18 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.Devices
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -49,8 +56,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -76,16 +86,25 @@ fun AccountTransferScreen(vm: ChatViewModel, onBack: () -> Unit) {
         showPhrase = false
         onBack()
     }) {
+        val colors = MaterialTheme.colorScheme
         TransferLimits()
-        Text("Запишите 12 слов по порядку и храните их в безопасном месте. Не отправляйте их никому: знающий эти слова может войти под вашей сетевой личностью.")
-        Text("На чистой установке при первом запуске выберите «Восстановить по 12 словам».")
-        OutlinedButton(onClick = { showPhrase = !showPhrase }, enabled = secure) {
+        HorizontalDivider(color = colors.outlineVariant)
+        AccountSectionTitle("Фраза восстановления", Icons.Filled.Key)
+        Text("Запишите 12 слов по порядку и храните их в безопасном месте. Не отправляйте их никому: знающий эти слова может войти под вашей сетевой личностью.",
+            style = MaterialTheme.typography.bodyMedium)
+        Text("На чистой установке при первом запуске выберите «Восстановить по 12 словам».",
+            style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+        OutlinedButton(onClick = { showPhrase = !showPhrase }, enabled = secure,
+            shape = MaterialTheme.shapes.small, colors = ButtonDefaults.outlinedButtonColors(contentColor = colors.secondary),
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
             Text(if (showPhrase) "Скрыть слова" else "Показать 12 слов")
         }
+        Text("Слова автоматически скрываются, когда приложение уходит в фон.",
+            style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         if (secure && showPhrase) {
             val words = vm.currentMnemonic()
             if (YggCryptoEngine.isValidMnemonic12(words)) {
-                Surface(color = MaterialTheme.colorScheme.surfaceVariant, shape = MaterialTheme.shapes.medium) {
+                Surface(color = colors.surfaceContainerLow, contentColor = colors.onSurface, shape = MaterialTheme.shapes.small) {
                     Text(
                         text = words.mapIndexed { index, word -> "${index + 1}. $word" }.joinToString("\n"),
                         modifier = Modifier.fillMaxWidth().padding(16.dp).clearAndSetSemantics { },
@@ -111,6 +130,7 @@ fun AccountOnboardingScreen(onReady: () -> Unit) {
     var showInput by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var feedback by remember { mutableStateOf<String?>(null) }
+    var feedbackError by remember { mutableStateOf(false) }
     var existingUsable by remember { mutableStateOf(false) }
 
     fun closeRestore() {
@@ -118,6 +138,7 @@ fun AccountOnboardingScreen(onReady: () -> Unit) {
         showInput = false
         restoring = false
         feedback = null
+        feedbackError = false
     }
 
     fun save(restore: Boolean) {
@@ -125,6 +146,7 @@ fun AccountOnboardingScreen(onReady: () -> Unit) {
         val input = if (restore) entry.read() else ""
         busy = true
         feedback = null
+        feedbackError = false
         scope.launch {
             val (result, usable) = withContext(Dispatchers.IO) {
                 val result = if (restore) identity.restore(input) else identity.create()
@@ -142,6 +164,8 @@ fun AccountOnboardingScreen(onReady: () -> Unit) {
                 }
                 SaveResult.STORAGE_ERROR -> "Не удалось сохранить аккаунт. Проверьте свободное место и попробуйте ещё раз."
             }
+            feedbackError = result == SaveResult.INVALID_PHRASE || result == SaveResult.STORAGE_ERROR ||
+                (result == SaveResult.ALREADY_EXISTS && !usable)
             if (result == SaveResult.SAVED) {
                 entry.clear()
                 showInput = false
@@ -155,33 +179,16 @@ fun AccountOnboardingScreen(onReady: () -> Unit) {
         showInput = false
     }
     BackHandler(enabled = restoring || busy) { if (!busy) closeRestore() }
-    AccountPane(
-        title = if (restoring) "Восстановление аккаунта" else "Добро пожаловать в ZDT Chat",
-        onBack = if (restoring && !busy) ::closeRestore else null,
-    ) {
-        if (restoring && secure) {
-            TransferLimits()
-            Text("Введите 12 английских слов в исходном порядке через пробел.")
-            MnemonicEntryField(entry, showInput, !busy) { feedback = null }
-            TextButton(onClick = { showInput = !showInput }, enabled = !busy) {
-                Text(if (showInput) "Скрыть введённые слова" else "Показать введённые слова")
-            }
-            Button(onClick = { save(restore = true) }, enabled = !busy && entry.hasInput) {
-                Text("Восстановить аккаунт")
-            }
-        } else {
-            Text("Создайте новую сетевую личность или восстановите прежнюю на этом устройстве.")
-            Button(onClick = { save(restore = false) }, enabled = !busy) {
-                Text("Создать новый аккаунт")
-            }
-            OutlinedButton(onClick = {
-                feedback = null
-                restoring = true
-            }, enabled = secure && !busy) {
-                Text("Восстановить по 12 словам")
+    val status: @Composable () -> Unit = {
+        feedback?.let { message ->
+            val colors = MaterialTheme.colorScheme
+            Surface(shape = MaterialTheme.shapes.medium,
+                color = if (feedbackError) colors.errorContainer else colors.secondaryContainer,
+                contentColor = if (feedbackError) colors.onErrorContainer else colors.onSecondaryContainer,
+                modifier = Modifier.fillMaxWidth()) {
+                Text(message, Modifier.padding(12.dp), style = MaterialTheme.typography.bodyMedium)
             }
         }
-        feedback?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         if (existingUsable && !busy) {
             TextButton(onClick = {
                 entry.clear()
@@ -190,12 +197,48 @@ fun AccountOnboardingScreen(onReady: () -> Unit) {
             }) { Text("Открыть сохранённый аккаунт") }
         }
     }
+    if (!restoring || !secure) {
+        AccountWelcome(creating = busy, canRestore = secure, onCreate = { save(restore = false) }, onRestore = {
+            feedback = null
+            restoring = true
+        }, status = status)
+    } else AccountPane(title = "Восстановление аккаунта", onBack = if (busy) null else ::closeRestore) {
+        val colors = MaterialTheme.colorScheme
+        AccountSectionTitle("Фраза восстановления", Icons.Filled.Key)
+        Text("Введите 12 английских слов в исходном порядке через пробел.", style = MaterialTheme.typography.bodyMedium,
+            color = colors.onSurfaceVariant)
+        MnemonicEntryField(entry, showInput, !busy) { feedback = null }
+        TextButton(onClick = { showInput = !showInput }, enabled = !busy, shape = MaterialTheme.shapes.small,
+            colors = ButtonDefaults.textButtonColors(contentColor = colors.secondary), modifier = Modifier.heightIn(min = 48.dp)) {
+            Text(if (showInput) "Скрыть введённые слова" else "Показать введённые слова")
+        }
+        status()
+        Button(onClick = { save(restore = true) }, enabled = !busy && entry.hasInput,
+            shape = MaterialTheme.shapes.small, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+            Text(if (busy) "Восстанавливаем…" else "Восстановить аккаунт")
+        }
+        HorizontalDivider(Modifier.padding(vertical = 4.dp), color = colors.outlineVariant)
+        TransferLimits()
+    }
 }
 
 @Composable
 private fun TransferLimits() {
-    Text("12 слов восстанавливают только сетевую личность. Профиль, ключи чатов и история не переносятся.")
-    Text("Старый чат использует ту же сетевую личность, даже в фоне. Перед восстановлением принудительно остановите чат на старом устройстве и не запускайте оба одновременно.")
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        AccountSectionTitle("Что переносится", Icons.Filled.Devices)
+        Text("12 слов восстанавливают только сетевую личность. Профиль, ключи чатов и история не переносятся.",
+            style = MaterialTheme.typography.bodyMedium)
+        Text("Старый чат использует ту же сетевую личность, даже в фоне. Перед восстановлением принудительно остановите чат на старом устройстве и не запускайте оба одновременно.",
+            style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+    }
+}
+
+@Composable
+private fun AccountSectionTitle(title: String, icon: ImageVector) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        Icon(icon, null, tint = MaterialTheme.colorScheme.secondary, modifier = Modifier.size(20.dp))
+        Text(title, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+    }
 }
 
 @Composable
@@ -204,21 +247,25 @@ private fun AccountPane(
     onBack: (() -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
-    Column(
-        modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
-            .statusBarsPadding().navigationBarsPadding().imePadding()
-            .verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            onBack?.let {
-                IconButton(onClick = it) {
-                    Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад")
+    val colors = MaterialTheme.colorScheme
+    Surface(modifier = Modifier.fillMaxSize(), color = colors.surface, contentColor = colors.onSurface) {
+        Column(Modifier.navigationBarsPadding().imePadding(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Surface(color = colors.surfaceContainerLow, contentColor = colors.onSurface) {
+                Box(Modifier.fillMaxWidth().statusBarsPadding(), contentAlignment = Alignment.Center) {
+                    Row(Modifier.widthIn(max = 500.dp).fillMaxWidth().heightIn(min = 52.dp).padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        onBack?.let {
+                            IconButton(onClick = it) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Назад") }
+                        }
+                        Text(title, style = MaterialTheme.typography.titleMedium,
+                            modifier = Modifier.padding(horizontal = if (onBack == null) 12.dp else 4.dp, vertical = 4.dp).semantics { heading() })
+                    }
                 }
             }
-            Text(title, style = MaterialTheme.typography.headlineSmall)
+            HorizontalDivider(color = colors.outlineVariant)
+            Column(Modifier.widthIn(max = 500.dp).fillMaxWidth().verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(10.dp), content = content)
         }
-        content()
     }
 }
 
@@ -240,7 +287,7 @@ private fun rememberSecureAccountWindow(): Boolean {
 private fun MnemonicEntryField(entry: MnemonicEntry, visible: Boolean, enabled: Boolean, onChange: () -> Unit) {
     val change by rememberUpdatedState(onChange)
     val colors = MaterialTheme.colorScheme
-    Surface(color = colors.surfaceVariant, shape = MaterialTheme.shapes.medium) {
+    Surface(color = colors.surfaceContainerLow, shape = MaterialTheme.shapes.small, border = BorderStroke(1.dp, colors.outline)) {
         AndroidView(
             modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = 12.dp),
             factory = { context ->
@@ -301,7 +348,7 @@ private class MnemonicEditText(context: Context) : EditText(context) {
         transformationMethod = PasswordTransformationMethod.getInstance()
     }
 
-    // Also blocks hardware-keyboard clipboard shortcuts, not just the visible context menu.
+    // Блокирует и горячие клавиши буфера обмена, а не только видимое контекстное меню.
     override fun onTextContextMenuItem(id: Int): Boolean = false
 
     fun showPhrase(visible: Boolean) {

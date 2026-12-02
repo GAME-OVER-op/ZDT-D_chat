@@ -85,7 +85,7 @@ internal class RtcMedia(private val context: Context, private val group: Boolean
         val config = PeerConnection.RTCConfiguration(rtcIceServers).apply {
             sdpSemantics = PeerConnection.SdpSemantics.UNIFIED_PLAN
             bundlePolicy = PeerConnection.BundlePolicy.MAXBUNDLE
-            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.DISABLED
+            tcpCandidatePolicy = PeerConnection.TcpCandidatePolicy.ENABLED
             continualGatheringPolicy = PeerConnection.ContinualGatheringPolicy.GATHER_ONCE
         }
         val pc = factory.createPeerConnection(config, result.observer) ?: return null
@@ -190,7 +190,12 @@ private class RtcLinkHandle(
         val active = pc ?: return
         if (closed || !localSet) return
         val local = active.localDescription ?: return
-        description(local.type == SessionDescription.Type.ANSWER, local.description)
+        // Candidates use their own trickle messages. Keep SDP small and avoid coupling a valid
+        // offer to every candidate (for example TCP hints an older client may ignore).
+        val sdp = local.description.lineSequence().map { it.trimEnd('\r') }.filterNot {
+            it.startsWith("a=candidate:") || it == "a=end-of-candidates"
+        }.joinToString("\r\n")
+        description(local.type == SessionDescription.Type.ANSWER, sdp)
     }
 
     private fun makeSdp(answer: Boolean) {

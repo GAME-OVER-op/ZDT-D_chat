@@ -3,9 +3,6 @@ package com.zdtd.chat.ui
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -17,6 +14,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -35,25 +33,22 @@ import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.AssistChip
-import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilledTonalButton
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
-import androidx.compose.material3.TextField
-import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -67,7 +62,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -123,7 +120,7 @@ private fun MetricCard(
         animationSpec = spring(stiffness = 320f, dampingRatio = 0.78f),
     )
     Card(
-        modifier = modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth().bubbleAppearOnce(title),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(
             containerColor = ZdtPalette.Surface,
@@ -156,6 +153,7 @@ private fun MetricCard(
 
 @Composable
 private fun StatRow(label: String, value: String, valueColor: Color = ZdtPalette.TextPrimary) {
+    val appear = bubbleAppear()
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.SpaceBetween,
@@ -165,10 +163,7 @@ private fun StatRow(label: String, value: String, valueColor: Color = ZdtPalette
         Spacer(Modifier.size(8.dp))
         AnimatedContent(
             targetState = value,
-            transitionSpec = {
-                fadeIn(animationSpec = spring(stiffness = 320f)) togetherWith
-                    fadeOut(animationSpec = spring(stiffness = 320f))
-            },
+            transitionSpec = { appear.asContentTransform() },
             label = "stat-$label",
         ) { shown ->
             Text(
@@ -181,12 +176,31 @@ private fun StatRow(label: String, value: String, valueColor: Color = ZdtPalette
     }
 }
 
+/** Неинтерактивная плашка статуса: раньше AssistChip выглядел как кнопка, но ничего не делал. */
+@Composable
+private fun StatusPill(text: String, color: Color, leadingDot: Boolean = false) {
+    Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = color.copy(alpha = 0.14f),
+        contentColor = color,
+    ) {
+        Row(Modifier.padding(horizontal = 12.dp, vertical = 6.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (leadingDot) {
+                OnlineDot(Modifier.size(8.dp), color = color)
+                Spacer(Modifier.size(6.dp))
+            }
+            Text(text, style = MaterialTheme.typography.labelMedium)
+        }
+    }
+}
+
 /** Статистика: сегментированный период, анимированные счётчики и прогресс-индикаторы. */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StatsScreen(state: ChatUiState, modifier: Modifier = Modifier) {
     var period by rememberSaveable { mutableIntStateOf(7) }
     val periods = listOf(7, 14, 30)
+    val appear = bubbleAppear()
 
     Column(
         modifier = modifier
@@ -243,10 +257,7 @@ fun StatsScreen(state: ChatUiState, modifier: Modifier = Modifier) {
         MetricCard("Время работы", Icons.Filled.Info, ZdtPalette.BrandYellow) {
             AnimatedContent(
                 targetState = formatUptime(state.uptimeMs),
-                transitionSpec = {
-                    fadeIn(animationSpec = spring(stiffness = 300f)) togetherWith
-                        fadeOut(animationSpec = spring(stiffness = 300f))
-                },
+                transitionSpec = { appear.asContentTransform() },
                 label = "uptime",
             ) { uptime ->
                 Text(
@@ -258,17 +269,13 @@ fun StatsScreen(state: ChatUiState, modifier: Modifier = Modifier) {
             }
         }
 
-        MetricCard("Подключение", Icons.Filled.Check, ZdtPalette.Green) {
-            AssistChip(
-                onClick = {},
-                label = { Text(state.connectionLabel) },
-                leadingIcon = { OnlineDot() },
-                colors = AssistChipDefaults.assistChipColors(
-                    containerColor = ZdtPalette.Green.copy(alpha = 0.12f),
-                    labelColor = ZdtPalette.Green,
-                    leadingIconContentColor = ZdtPalette.Green,
-                ),
-            )
+        val connectionColor = when (state.connectionLabel) {
+            "Нет соединения" -> ZdtPalette.BrandRed
+            "В сети", "Локальная сеть" -> ZdtPalette.Green
+            else -> ZdtPalette.TextMuted
+        }
+        MetricCard("Подключение", Icons.Filled.Check, connectionColor) {
+            StatusPill(state.connectionLabel, connectionColor, leadingDot = true)
             Spacer(Modifier.height(10.dp))
             Text(state.statusText, color = ZdtPalette.TextSecondary, style = MaterialTheme.typography.bodyMedium)
         }
@@ -322,22 +329,9 @@ fun StatsScreen(state: ChatUiState, modifier: Modifier = Modifier) {
                                     Text("Пиров: ${transport.peers}", color = ZdtPalette.TextMuted, style = MaterialTheme.typography.labelSmall)
                                 }
                             }
-                            AssistChip(
-                                onClick = {},
-                                label = {
-                                    Text(
-                                        if (transport.available) "АКТИВЕН" else "НЕДОСТУПЕН",
-                                        style = MaterialTheme.typography.labelSmall,
-                                    )
-                                },
-                                colors = AssistChipDefaults.assistChipColors(
-                                    containerColor = if (transport.available) {
-                                        ZdtPalette.Green.copy(alpha = 0.12f)
-                                    } else {
-                                        ZdtPalette.TextMuted.copy(alpha = 0.1f)
-                                    },
-                                    labelColor = if (transport.available) ZdtPalette.Green else ZdtPalette.TextMuted,
-                                ),
+                            StatusPill(
+                                text = if (transport.available) "АКТИВЕН" else "НЕДОСТУПЕН",
+                                color = if (transport.available) ZdtPalette.Green else ZdtPalette.TextMuted,
                             )
                         }
                     }
@@ -356,6 +350,7 @@ fun StatsScreen(state: ChatUiState, modifier: Modifier = Modifier) {
 
 @Composable
 private fun MessageHistogram(state: ChatUiState, period: Int, modifier: Modifier) {
+    val appear = bubbleAppear()
     val today = LocalDate.now()
     val days = (period - 1 downTo 0).map { today.minusDays(it.toLong()) }
     val counts = state.messages
@@ -400,10 +395,7 @@ private fun MessageHistogram(state: ChatUiState, period: Int, modifier: Modifier
                 Spacer(Modifier.height(4.dp))
                 AnimatedContent(
                     targetState = count.toString(),
-                    transitionSpec = {
-                        fadeIn(animationSpec = spring(stiffness = 320f)) togetherWith
-                            fadeOut(animationSpec = spring(stiffness = 320f))
-                    },
+                    transitionSpec = { appear.asContentTransform() },
                     label = "bar-count-$day",
                 ) { shown ->
                     Text(shown, color = ZdtPalette.TextSecondary, style = MaterialTheme.typography.labelSmall)
@@ -427,6 +419,7 @@ fun ToolsScreen(
     val clipboard = LocalClipboardManager.current
     var copied by rememberSaveable { mutableStateOf(false) }
     var confirmClear by rememberSaveable { mutableStateOf(false) }
+    val appear = bubbleAppear()
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -453,10 +446,20 @@ fun ToolsScreen(
                     online = true,
                 )
                 Spacer(Modifier.size(12.dp))
-                Column {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        state.me.displayName.ifBlank { "Пользователь" },
+                        style = MaterialTheme.typography.titleMedium,
+                        color = ZdtPalette.TextPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (state.me.statusText.isNotBlank()) {
+                        Text(state.me.statusText, style = MaterialTheme.typography.bodySmall, color = ZdtPalette.TextSecondary,
+                            maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
                     RoleChip(label = state.self.role.label, accent = state.self.role.color())
                     if (state.self.isSelf) {
-                        Spacer(Modifier.size(4.dp))
                         Text("это вы", color = ZdtPalette.Green, style = MaterialTheme.typography.labelSmall)
                     }
                 }
@@ -483,10 +486,7 @@ fun ToolsScreen(
                 Spacer(Modifier.size(8.dp))
                 AnimatedContent(
                     targetState = copied,
-                    transitionSpec = {
-                        fadeIn(animationSpec = spring(stiffness = 320f)) togetherWith
-                            fadeOut(animationSpec = spring(stiffness = 320f))
-                    },
+                    transitionSpec = { appear.asContentTransform() },
                     label = "copy-state",
                 ) { isCopied ->
                     Text(if (isCopied) "Скопировано" else "Копировать ID")
@@ -594,11 +594,6 @@ fun ProfileScreen(
     val draftName = name.trim()
     val draftStatus = status.trim()
     val dirty = draftName != state.me.displayName || draftStatus != state.me.statusText
-    val fieldColors = TextFieldDefaults.colors(
-        focusedContainerColor = Color.Transparent,
-        unfocusedContainerColor = Color.Transparent,
-        unfocusedIndicatorColor = ZdtPalette.Divider,
-    )
 
     // Смена аватара не сбрасывает несохранённое имя и статус.
     LaunchedEffect(state.me.displayName, state.me.statusText) {
@@ -616,92 +611,56 @@ fun ProfileScreen(
         outgoing = false,
     )
 
-    Column(
-        modifier = modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .verticalScroll(rememberScrollState()),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().background(colors.surfaceContainerLow).padding(20.dp),
-            horizontalArrangement = Arrangement.spacedBy(16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(modifier = Modifier.size(84.dp)) {
-                Avatar(state.me.avatarBase64, draftName.ifEmpty { state.me.displayName }, ZdtPalette.BrandRed, 84.dp)
-                SmallCameraButton(onClick = onPickAvatar, modifier = Modifier.align(Alignment.BottomEnd))
-            }
-            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    draftName.ifEmpty { "Пользователь" }, style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis,
-                )
-                if (draftStatus.isNotEmpty()) {
-                    Text(
-                        draftStatus, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant,
-                        maxLines = 3, overflow = TextOverflow.Ellipsis,
-                    )
+    PanelList(modifier.fillMaxSize().background(colors.surfaceContainerLow)) {
+        Surface(shape = MaterialTheme.shapes.medium, color = colors.surface) {
+            Column {
+                Row(Modifier.fillMaxWidth().padding(16.dp), horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    val savedName = state.me.displayName.ifBlank { "Пользователь" }
+                    Avatar(state.me.avatarBase64, savedName, size = 56.dp, decorative = true)
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        Text(savedName, style = MaterialTheme.typography.titleLarge)
+                        if (state.me.statusText.isNotBlank()) {
+                            Text(state.me.statusText, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+                        }
+                        Text(state.self.role.label, style = MaterialTheme.typography.labelLarge, color = state.self.role.color())
+                    }
                 }
-                RoleChip(label = state.self.role.label, accent = state.self.role.color())
+                PanelDivider()
+                PanelAction("Выбрать аватар", Icons.Filled.CameraAlt, onClick = onPickAvatar)
             }
         }
-        HorizontalDivider(color = ZdtPalette.Divider)
-        Column(
-            Modifier.fillMaxWidth().background(colors.surface).padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            TextField(
-                value = name,
-                onValueChange = { name = it.take(40) },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Имя") },
-                singleLine = true,
-                colors = fieldColors,
-            )
-            TextField(
-                value = status,
-                onValueChange = { status = it.take(120) },
-                modifier = Modifier.fillMaxWidth(),
-                label = { Text("Статус") },
-                singleLine = true,
-                colors = fieldColors,
-            )
-            Button(
-                onClick = { onSave(draftName, draftStatus, state.me.avatarBase64) },
-                enabled = draftName.isNotEmpty() && dirty,
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Icon(Icons.Filled.Check, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(Modifier.size(8.dp))
-                Text("Сохранить профиль")
+        PanelSection("Имя и статус") {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = name, onValueChange = { name = it.take(40) }, modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Имя") }, singleLine = true, shape = MaterialTheme.shapes.small,
+                )
+                OutlinedTextField(
+                    value = status, onValueChange = { status = it.take(120) }, modifier = Modifier.fillMaxWidth(),
+                    label = { Text("Статус") }, singleLine = true, shape = MaterialTheme.shapes.small,
+                )
+                Button(
+                    onClick = { onSave(draftName, draftStatus, state.me.avatarBase64) },
+                    enabled = draftName.isNotEmpty() && dirty, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                    shape = MaterialTheme.shapes.small,
+                ) { Text("Сохранить профиль") }
             }
         }
-        HorizontalDivider(color = ZdtPalette.Divider)
-        Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Как вас видят в чате", style = MaterialTheme.typography.titleMedium)
-            MessageCard(
-                message = previewMessage,
-                peerName = draftName.ifEmpty { "Пользователь" },
-                avatarBase64 = state.me.avatarBase64,
-            )
+        PanelSection("Как вас видят в чате") {
+            Box(Modifier.fillMaxWidth().background(colors.surfaceContainer).padding(12.dp)) {
+                MessageCard(message = previewMessage, peerName = draftName.ifEmpty { "Пользователь" }, avatarBase64 = state.me.avatarBase64)
+            }
         }
-    }
-}
-
-@Composable
-private fun SmallCameraButton(onClick: () -> Unit, modifier: Modifier = Modifier) {
-    val buttonSize by animateDpAsState(
-        targetValue = 38.dp,
-        animationSpec = spring(stiffness = 320f, dampingRatio = 0.74f),
-        label = "camera-size",
-    )
-    androidx.compose.material3.SmallFloatingActionButton(
-        onClick = onClick,
-        modifier = modifier.size(buttonSize),
-        containerColor = ZdtPalette.BrandRed,
-        contentColor = MaterialTheme.colorScheme.onPrimary,
-    ) {
-        Icon(Icons.Filled.CameraAlt, contentDescription = "Выбрать аватар")
+        PanelSection("Сетевая личность", Modifier.testTag("profile-identity")) {
+            Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val identityStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace)
+                Text(cryptoLabel(state.self.cryptoId), style = identityStyle)
+                Text("Публичный ключ: ${shortHex(state.self.publicKeyHex)}", style = identityStyle)
+                Text("Эти данные вычисляются из ключа и не меняются через профиль.",
+                    style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
+            }
+        }
     }
 }
 

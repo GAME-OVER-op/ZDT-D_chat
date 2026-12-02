@@ -18,12 +18,29 @@ internal class ProtectedRoom private constructor(
     val name: String get() = title?.value ?: localName
     val avatarBase64: String get() = avatar?.displayAvatar.orEmpty()
     private val metadataKey by lazy { subkey("zdt-room-metadata-v1") }
+    private val historyKey by lazy { subkey("zdt-room-history-v1") }
 
     fun invite(): String = ConversationCipher.exportKey(key).replaceFirst("ZDTC1-", INVITE_PREFIX)
 
     fun callControlKey(): ByteArray = subkey("zdt-room-call-control-v1")
 
     fun mutationKey(): ByteArray = subkey("zdt-room-mutation-v1")
+
+    fun sealHistory(sender: String, recipient: String, token: String, wires: String = ""): String =
+        FieldCodec.encode(listOf(id, ConversationCipher.seal(
+            FieldCodec.encode(listOf("room-history-v1", id, sender, recipient, token, wires)), historyKey)))
+
+    fun openHistory(sender: String, recipient: String, payload: String): Pair<String, String>? {
+        val opened = ConversationCipher.open(payload, historyKey) ?: return null
+        val parts = FieldCodec.decode(opened, 6) ?: return null
+        if (parts[0] != "room-history-v1" || parts[1] != id || parts[2] != sender || parts[3] != recipient ||
+            !ConversationKeySync.validNonce(parts[4])) return null
+        if (recipient.isEmpty()) {
+            if (parts[5].length > HISTORY_KNOWN_LIMIT * 33 ||
+                (parts[5].isNotEmpty() && parts[5].split('\n').any { !ConversationKeySync.validNonce(it) })) return null
+        } else if (parts[5].length !in 1..HISTORY_WIRE_LIMIT) return null
+        return parts[4] to parts[5]
+    }
 
     private fun subkey(domain: String): ByteArray = javax.crypto.Mac.getInstance("HmacSHA256").run {
         init(javax.crypto.spec.SecretKeySpec(key, "HmacSHA256"))
@@ -33,11 +50,23 @@ internal class ProtectedRoom private constructor(
     fun seal(author: String, text: String): String = FieldCodec.encode(listOf(id,
         ConversationCipher.seal(FieldCodec.encode(listOf("room-text-v1", id, author, text)), key)))
 
+    fun sealReply(author: String, reply: ReplyPayload): String = FieldCodec.encode(listOf(id,
+        ConversationCipher.seal(FieldCodec.encode(listOf("room-reply-v1", id, author, reply.target, reply.text)), key)))
+
     fun open(author: String, ciphertext: String): String? {
+        return openMessage(author, ciphertext)?.takeIf { it.target.isEmpty() }?.text
+    }
+
+    fun openMessage(author: String, ciphertext: String): ReplyPayload? {
         val body = ConversationCipher.open(ciphertext, key) ?: return null
-        val fields = FieldCodec.decode(body, 4) ?: return null
-        if (fields[0] != "room-text-v1" || fields[1] != id || fields[2] != author) return null
-        return fields[3].takeIf { it.isNotBlank() && it.length <= AutoConfig.MAX_MESSAGE_CHARS }
+        FieldCodec.decode(body, 4)?.let { fields ->
+            if (fields[0] != "room-text-v1" || fields[1] != id || fields[2] != author) return null
+            return fields[3].takeIf { it.isNotBlank() && it.length <= AutoConfig.MAX_MESSAGE_CHARS }?.let { ReplyPayload(it) }
+        }
+        val (domain, room, claimedAuthor, target, text) = FieldCodec.decode(body, 5) ?: return null
+        if (domain != "room-reply-v1" || room != id || claimedAuthor != author || !ReplyPayload.validTarget(target) ||
+            text.isBlank() || text.length > AutoConfig.MAX_MESSAGE_CHARS) return null
+        return ReplyPayload(text, target)
     }
 
     fun metadata(field: RoomMetadataField): RoomMetadataChange? = when (field) {
@@ -95,6 +124,9 @@ internal class ProtectedRoom private constructor(
     companion object {
         const val INVITE_PREFIX = "ZDTROOM1-"
         const val MAX_NAME_CHARS = 48
+        const val HISTORY_TYPE = "ROOM_HIST"
+        const val HISTORY_WIRE_LIMIT = 22_000
+        const val HISTORY_KNOWN_LIMIT = 64
         private const val METADATA_PREFIX = "meta1:" // ':' is not in the legacy room ciphertext alphabet.
         private const val MAX_METADATA_PAYLOAD = 10_400 // Leaves space for FieldCodec under ROOM_MSG's 14,000 chars.
 

@@ -1,11 +1,10 @@
 package com.zdtd.chat.ui
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.spring
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.slideInVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -22,6 +21,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.LockOpen
+import androidx.compose.material.icons.filled.Key
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -35,6 +36,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -137,6 +139,7 @@ fun ConversationsScreen(
         onKeyClick = { conversation ->
             keyTarget = conversation
             keyInput = ""
+            keyError = false
         },
     )
 
@@ -190,6 +193,7 @@ private fun ConversationsContent(
             items(privateChats, key = { it.id }) { conversation ->
                 ConversationRow(
                     conversation = conversation,
+                    status = state.knownPeers.firstOrNull { it.publicKeyHex == conversation.peerKeyHex }?.statusText.orEmpty(),
                     onClick = { onConversationClick(conversation.id) },
                     onKeyClick = { onKeyClick(conversation) },
                 )
@@ -211,11 +215,12 @@ private fun ConversationsContent(
 @Composable
 private fun ConversationRow(
     conversation: ChatConversation,
+    status: String,
     onClick: () -> Unit,
     onKeyClick: () -> Unit,
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().bubbleAppearOnce(conversation.id),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
             containerColor = ZdtPalette.SurfaceAlt,
@@ -256,6 +261,15 @@ private fun ConversationRow(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (status.isNotBlank()) {
+                    Text(
+                        text = status,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = ZdtPalette.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Text(
                     text = if (conversation.lastText.isEmpty()) {
                         "Сообщений пока нет"
@@ -281,7 +295,7 @@ private fun ConversationRow(
                     )
                 }
             }
-            TextButton(onClick = onKeyClick) {
+            TextButton(onClick = onKeyClick, modifier = Modifier.heightIn(min = 48.dp)) {
                 Text("Ключ шифрования")
             }
         }
@@ -300,16 +314,18 @@ fun ConversationKeyDialog(
     onDismiss: () -> Unit,
 ) {
     var copied by remember { mutableStateOf<Boolean?>(null) }
-    val accent by rememberAnimatedColor(
-        targetValue = if (conversation.encrypted) ZdtPalette.Green else ZdtPalette.BrandRed,
-        animationSpec = spring(stiffness = 320f, dampingRatio = 0.78f),
-        label = "key-accent",
-    )
+    val colors = MaterialTheme.colorScheme
+    val accent = if (conversation.encrypted) ZdtPalette.Green else colors.secondary
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("Ключ шифрования") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Filled.Key, null, modifier = Modifier.size(18.dp), tint = accent)
+                    Text(conversation.security.title(), style = MaterialTheme.typography.labelLarge, color = accent)
+                }
+                Spacer(Modifier.height(8.dp))
                 Text(
                     text = "Передайте ключ ${conversation.displayName.ifEmpty { cryptoLabel(conversation.cryptoId) }} по другому защищённому каналу. " +
                         "Для проверки на двух устройствах должен быть один и тот же ключ.",
@@ -323,7 +339,8 @@ fun ConversationKeyDialog(
                     modifier = Modifier.fillMaxWidth(),
                     label = { Text("Ключ (base64)") },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = MaterialTheme.shapes.small,
+                    isError = error,
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = ZdtPalette.TextPrimary,
                         unfocusedTextColor = ZdtPalette.TextPrimary,
@@ -342,7 +359,9 @@ fun ConversationKeyDialog(
                         modifier = Modifier.padding(top = 8.dp),
                     )
                 }
-                Text(conversation.security.title(), style = MaterialTheme.typography.labelMedium, color = accent, modifier = Modifier.padding(top = 8.dp))
+                TextButton(onClick = { copied = onCopy() }, modifier = Modifier.heightIn(min = 48.dp)) {
+                    Text("Скопировать мой ключ")
+                }
                 copied?.let { ok ->
                     Text(if (ok) "Ключ скопирован в буфер обмена" else "Не удалось скопировать ключ",
                         style = MaterialTheme.typography.labelMedium, color = if (ok) ZdtPalette.Green else ZdtPalette.BrandRed)
@@ -355,19 +374,12 @@ fun ConversationKeyDialog(
             }
         },
         dismissButton = {
-            Row {
-                TextButton(onClick = { copied = onCopy() }) {
-                    Text("Скопировать мой ключ")
-                }
-                TextButton(onClick = onDismiss) {
-                    Text("Отмена")
-                }
-            }
+            TextButton(onClick = onDismiss) { Text("Отмена") }
         },
     )
 }
 
-/** Красный баннер отсутствия шифрования в личном чате. */
+/** Сплошная полоса под шапкой: ожидание подтверждения отличается от ошибки или отсутствия ключа. */
 @Composable
 fun EncryptionWarningBanner(
     modifier: Modifier = Modifier,
@@ -375,20 +387,20 @@ fun EncryptionWarningBanner(
     onKeyClick: (() -> Unit)? = null,
 ) {
     val colors = MaterialTheme.colorScheme
-    Card(
-        modifier = modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
-        shape = RoundedCornerShape(14.dp),
-        colors = CardDefaults.cardColors(
-            containerColor = colors.errorContainer,
-            contentColor = colors.onErrorContainer,
-        ),
+    val waiting = security == ConversationSecurity.WAITING
+    val safe = security == ConversationSecurity.VERIFIED
+    Surface(
+        modifier = modifier.fillMaxWidth(),
+        color = if (waiting || safe) colors.secondaryContainer else colors.errorContainer,
+        contentColor = if (waiting || safe) colors.onSecondaryContainer else colors.onErrorContainer,
     ) {
         Row(
-            Modifier.fillMaxWidth().padding(12.dp),
+            Modifier.fillMaxWidth().then(if (onKeyClick == null) Modifier else Modifier.clickable(
+                onClickLabel = "Настроить ключ", onClick = onKeyClick)).padding(horizontal = 16.dp, vertical = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
-                imageVector = Icons.Filled.Lock,
+                imageVector = if (safe) Icons.Filled.Lock else if (waiting) Icons.Filled.Key else Icons.Filled.LockOpen,
                 contentDescription = null,
                 modifier = Modifier.size(18.dp),
             )
@@ -404,7 +416,8 @@ fun EncryptionWarningBanner(
                     ConversationSecurity.VERIFIED -> "Подтверждено собеседником."
                 }
                 Text(hint, style = MaterialTheme.typography.bodySmall)
-                if (onKeyClick != null) TextButton(onClick = onKeyClick) { Text("Настроить ключ", color = colors.onErrorContainer) }
+                if (onKeyClick != null) Text("Настроить ключ", style = MaterialTheme.typography.labelLarge,
+                    modifier = Modifier.padding(top = 3.dp))
             }
         }
     }

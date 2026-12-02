@@ -12,6 +12,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -461,6 +462,27 @@ class ChatStoreTest {
         store.close()
     }
 
+    @Test fun v2AttachmentReceiptRequiresThePersistedFileDigestAndAddressedPeer() {
+        val store = ChatStore(file)
+        val recipient = "ba".repeat(32)
+        val digest = "ab".repeat(32)
+        val msg = message("file-v2", 100L).copy(
+            outgoing = true, conversationId = recipient, delivery = "WAIT_ACK",
+            attachment = ChatAttachment("file-id", "video.mp4", "video/mp4", 32_000_000L, 2, sha256 = digest),
+        )
+        assertTrue(store.addMessage(msg))
+        assertEquals("FAILED", ChatStore(file).findMessage(msg.id)?.delivery)
+        assertEquals(digest, ChatStore(file).findMessage(msg.id)?.attachment?.sha256)
+        assertTrue(msg.attachment!!.previewDisabled)
+        assertFalse(store.updateAttachmentSend(msg.id, 0, "DELIVERED", confirmedBy = recipient))
+        assertFalse(store.updateAttachmentSend(msg.id, 0, "DELIVERED", confirmedBy = recipient, confirmedDigest = "dc".repeat(32)))
+        assertFalse(store.updateAttachmentSend(msg.id, 0, "DELIVERED", confirmedBy = "dc".repeat(32), confirmedDigest = digest))
+        assertEquals("WAIT_ACK", store.findMessage(msg.id)?.delivery)
+        assertTrue(store.updateAttachmentSend(msg.id, 0, "DELIVERED", confirmedBy = recipient, confirmedDigest = digest))
+        assertEquals("DELIVERED", ChatStore(file).findMessage(msg.id)?.delivery)
+        store.close()
+    }
+
     @Test
     fun selfConversationFromOldVersionIsHidden() {
         val store = ChatStore(file)
@@ -482,10 +504,134 @@ class ChatStoreTest {
         store.addPeer(ChatPeer(selfKey, "self", ChatRole.PEER, 1L, "LOCAL", isSelf = true))
         store.addMessage(message("legacy-1", 100L).copy(conversationId = selfKey, authorKeyHex = peerKey))
 
-        store.updateConversationId("legacy-1", peerKey)
+        store.migrateIncomingConversations(selfKey)
         assertEquals(peerKey, store.messages.value.first().conversationId)
         assertTrue(store.conversations.value.any { it.id == peerKey })
+        assertEquals(peerKey, ChatStore(file).messages.value.single().conversationId)
+    }
+
+    @Test
+    fun historyBatchPersistsSortedAcceptedMessagesInOneCoherentSnapshot() {
+        val store = ChatStore(file)
+        val early = message("early", 10L).copy(delivery = "SYNCED")
+        val privateMessage = message("private", 20L).copy(delivery = "SYNCED", conversationId = "aa", wire = "private-wire")
+        val sameTimestamp = message("same-time", 20L).copy(delivery = "SYNCED")
+        assertEquals(listOf(privateMessage, early, sameTimestamp),
+            store.addSyncedMessages(listOf(privateMessage, early, early, sameTimestamp)))
+        val snapshot = ChatStore(file).snapshots.value
+        assertEquals(listOf(early, privateMessage, sameTimestamp), snapshot.messages)
+        assertEquals(0L, snapshot.counters.received)
+        assertEquals("bb", snapshot.conversations.single { it.id == "aa" }.cryptoId)
+        assertTrue(snapshot.conversations.all { it.unread == 0 })
+    }
+
+    @Test
+    fun failedReplaceDoesNotEvictHistoryAndMessagesCanBeRetried() {
+        val store = ChatStore(file)
+        val history = List(AutoConfig.MESSAGE_HISTORY_LIMIT) { message("saved-$it", it.toLong()).copy(delivery = "SYNCED") }
+        assertEquals(history, store.addSyncedMessages(history))
+        val backup = File(dir, "backup.txt")
+        assertTrue(file.renameTo(backup))
+        assertTrue(file.mkdir()) // A directory cannot atomically be replaced by a file.
+        val newer = message("retry-sync", history.size.toLong()).copy(delivery = "SYNCED")
+        val incoming = message("retry-incoming", history.size + 1L)
+        val peer = ChatPeer("aa", "bb", ChatRole.PEER, 20L, "LAN")
+        assertTrue(store.addSyncedMessages(listOf(newer)).isEmpty())
+        assertFalse(store.recordIncoming(incoming, peer))
+        assertEquals(history, store.snapshots.value.messages)
+        assertEquals(0L, store.snapshots.value.counters.received)
+        assertTrue(dir.listFiles().orEmpty().none { it.name.startsWith("messages.txt.tmp-") })
+
+        assertTrue(file.delete())
+        assertTrue(backup.renameTo(file))
+        assertEquals(listOf(newer), store.addSyncedMessages(listOf(newer)))
+        assertTrue(store.recordIncoming(incoming, peer))
+        assertEquals(history.drop(2) + listOf(newer, incoming), ChatStore(file).messages.value)
+    }
+
+    @Test
+    fun outgoingAndCounterArePersistedTogetherAndDuplicateDoesNotCount() {
+        val store = ChatStore(file)
+        val outgoing = message("outgoing", 1L).copy(outgoing = true, delivery = "LOCAL")
+        assertTrue(store.recordOutgoing(outgoing))
+        assertFalse(store.recordOutgoing(outgoing))
+        val reopened = ChatStore(file).snapshots.value
+        assertEquals(listOf(outgoing), reopened.messages)
+        assertEquals(1L, reopened.counters.sent)
+    }
+
+    @Test
+    fun presenceChangesDoNotRewriteConversationSummariesOrHistory() {
+        val store = ChatStore(file)
+        val old = ChatPeer("peer", "cid", ChatRole.PEER, 10L, "LAN", displayName = "Имя", profileVersion = 1L)
+        store.addPeer(old)
+        store.ensureConversation(old.publicKeyHex)
+        val before = store.snapshots.value
+        val updated = old.copy(lastSeenAtMs = 30L, transport = "YGG")
+        store.addPeer(updated)
+        store.addPeer(old) // Finishing an older frame on another worker should not roll back presence.
+        val after = store.snapshots.value
+        assertSame(before.conversations, after.conversations)
+        assertEquals(listOf(updated), after.peers)
+        assertEquals(listOf(old), ChatStore(file).peers.value)
+    }
+
+    @Test
+    fun outgoingTransferPartsAndMessageAliasesSurviveRestart() {
+        val store = ChatStore(file)
+        val state = AttachmentTransferState("wire-1", "/tmp/payload", "ab".repeat(32), 3, "peer-key",
+            java.util.BitSet().apply { set(0); set(1) }, outgoing = true, startedAtMs = 42L)
+        assertTrue(store.recordAttachmentTransfer(state))
+        assertFalse(store.recordAttachmentTransfer(state.copy(id = "", total = 0)))
+        assertTrue(store.putMessageAlias("file-hash", "file-wire-1"))
+        assertFalse(store.putMessageAlias("file-hash", "file-wire-1"))
+        assertTrue(store.addMessage(message("file-wire-1", 10L).copy(outgoing = true)))
         store.close()
+
+        val reopened = ChatStore(file)
+        val restored = reopened.attachmentTransfer("wire-1", outgoing = true)!!
+        assertEquals("wire-1", restored.id)
+        assertEquals("/tmp/payload", restored.localPath)
+        assertEquals("ab".repeat(32), restored.sha256)
+        assertEquals(3, restored.total)
+        assertEquals("peer-key", restored.conversationId)
+        assertEquals(42L, restored.startedAtMs)
+        assertTrue(restored.outgoing)
+        assertEquals(setOf(0, 1), (0 until restored.total).filter { restored.parts[it] }.toSet())
+        assertEquals(listOf(restored), reopened.outgoingAttachmentTransfers())
+        assertTrue(reopened.incomingAttachmentTransfers().isEmpty())
+
+        assertEquals("file-wire-1", reopened.findMessage("file-hash")?.id)
+        assertTrue(reopened.addReaction("file-hash", ChatReaction("🔥", "peer-key"), false))
+        assertEquals(listOf(ChatReaction("🔥", "peer-key")), reopened.findMessage("file-wire-1")?.reactions)
+
+        assertTrue(reopened.markAttachmentTransferPart("wire-1", true, 2, persist = true))
+        assertFalse(reopened.markAttachmentTransferPart("wire-1", true, 2, persist = true))
+        assertFalse(reopened.markAttachmentTransferPart("wire-1", true, 7, persist = true))
+        val loaded = ChatStore(file)
+        assertEquals(setOf(0, 1, 2), (0 until 3).filter { loaded.attachmentTransfer("wire-1", true)!!.parts[it] }.toSet())
+        assertTrue(loaded.forgetAttachmentTransfer("wire-1", true))
+        assertNull(ChatStore(file).attachmentTransfer("wire-1", true))
+        loaded.close()
+        reopened.close()
+    }
+
+    @Test
+    fun incomingTransferAndBrokenTransferLinesAreHandled() {
+        val store = ChatStore(file)
+        assertTrue(store.recordAttachmentTransfer(AttachmentTransferState("local-1", "/tmp/stage", "cd".repeat(32),
+            2, "sender-key", java.util.BitSet().apply { set(1) }, outgoing = false)))
+        store.close()
+
+        file.appendText("T|broken\n", Charsets.UTF_8)
+        file.appendText("R|%%%not-base64%%%|x\n", Charsets.UTF_8)
+        val reopened = ChatStore(file)
+        val saved = reopened.attachmentTransfer("local-1", outgoing = false)!!
+        assertFalse(saved.outgoing)
+        assertEquals(setOf(1), (0 until 2).filter { saved.parts[it] }.toSet())
+        assertTrue(reopened.incomingAttachmentTransfers().isNotEmpty())
+        assertTrue(reopened.outgoingAttachmentTransfers().isEmpty())
+        reopened.close()
     }
 
     private fun message(id: String, timestampMs: Long, text: String = "text-$id"): ChatMessage =

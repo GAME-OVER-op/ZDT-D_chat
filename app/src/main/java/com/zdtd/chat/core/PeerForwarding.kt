@@ -27,14 +27,14 @@ internal data class ForwardedFrame(val leg: ForwardLeg, val inner: ChatFrame) {
             if (inner.toKeyHex.isEmpty() || inner.toKeyHex == inner.fromKeyHex ||
                 inner.timestampMs !in now - AutoConfig.MAX_PAST_SKEW_MS..now + AutoConfig.MAX_FUTURE_SKEW_MS) return null
             val request = leg == ForwardLeg.REQUEST || leg == ForwardLeg.DELIVERY
-            if (request && inner.type != "MSG" && inner.type != ConversationKeySync.QUERY) return null
+            if (request && !isTextFrame(inner.type) && inner.type != ConversationKeySync.QUERY) return null
             if (!request && inner.type != "ACK" && inner.type != ConversationKeySync.REPLY) return null
-            if (inner.type != "MSG" && inner.timestampMs !in now - 45_000..now + 30_000) return null
+            if (!isTextFrame(inner.type) && inner.timestampMs !in now - 45_000..now + 30_000) return null
             val relayEntrance = leg == ForwardLeg.REQUEST || leg == ForwardLeg.RECEIPT
             if (relayEntrance && (outer.fromKeyHex != inner.fromKeyHex || outer.toKeyHex in listOf(inner.fromKeyHex, inner.toKeyHex))) return null
             if (!relayEntrance && (outer.toKeyHex != inner.toKeyHex || outer.fromKeyHex in listOf(inner.fromKeyHex, inner.toKeyHex))) return null
             if (!ChatProtocol.verify(inner)) return null
-            if (inner.type == "MSG") {
+            if (isTextFrame(inner.type)) {
                 val opaque = runCatching { Base64.getDecoder().decode(inner.text).size }.getOrDefault(0) >= 29
                 if (!opaque || ChatContentCipher.open(inner.text) != null) return null
             }

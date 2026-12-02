@@ -5,11 +5,38 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.unit.dp
+
+/** Фон напоминает точечную бумагу: без картинок и контуров, похожих на сообщение или статус доставки. */
+@Composable
+internal fun Modifier.conversationBackdrop(): Modifier {
+    val colors = MaterialTheme.colorScheme
+    return drawWithCache {
+        val step = 32.dp.toPx()
+        val radius = 0.85.dp.toPx()
+        val dots = Path()
+        var y = step / 2
+        var row = 0
+        while (y < size.height) {
+            var x = if (row % 2 == 0) step / 2 else step
+            while (x < size.width) {
+                dots.addOval(Rect(Offset(x, y), radius))
+                x += step
+            }
+            row++
+            y += step
+        }
+        onDrawBehind {
+            drawRect(colors.background)
+            drawPath(dots, colors.onSurface.copy(alpha = 0.09f))
+        }
+    }
+}
 
 /** Статичная сетка и дорожки в духе рут-экрана ZDT-D, без покадрового пересчёта геометрии. */
 @Composable

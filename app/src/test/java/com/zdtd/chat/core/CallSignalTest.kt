@@ -32,6 +32,11 @@ class CallSignalTest {
         assertEquals(host, CallIce.decode(host.encode()))
         assertNull(CallIce.decode(host.copy(value = host.value.replace("host", "relay")).encode()))
         assertNull(CallIce.decode(host.copy(value = host.value.replace("udp", "tcp")).encode()))
+        val tcp = host.copy(value = host.value.replace("udp", "tcp") + " tcptype passive generation 0")
+        assertEquals(tcp, CallIce.decode(tcp.encode()))
+        assertNull(CallIce.decode(tcp.copy(value = tcp.value.replace("passive", "invalid")).encode()))
+        assertNotNull(offer.copy(sdp = audio.replace("UDP/TLS/RTP/SAVPF", "TCP/TLS/RTP/SAVPF") +
+            "a=${tcp.value}\r\n").seal(alice, bob, secret))
         assertFalse(CallSignal.validTime(100, 60_000))
     }
 

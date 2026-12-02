@@ -34,6 +34,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -85,7 +87,7 @@ internal fun QrCameraWindow(onQr: (String) -> Unit, onCameraError: () -> Unit) {
                     }
                 }
             } catch (_: Exception) {
-                // A bad frame must not prevent newer frames from being analyzed.
+                // Плохой кадр не должен мешать разбору следующих кадров.
             } finally {
                 image.close()
             }
@@ -116,7 +118,9 @@ internal fun QrCameraWindow(onQr: (String) -> Unit, onCameraError: () -> Unit) {
         Modifier.fillMaxWidth().height(240.dp).clip(shape).background(Color.Black).border(1.dp, accent, shape),
         contentAlignment = Alignment.Center,
     ) {
-        AndroidView(factory = { view }, modifier = Modifier.fillMaxSize())
+        AndroidView(factory = { view }, modifier = Modifier.fillMaxSize().clearAndSetSemantics {
+            contentDescription = "Предпросмотр камеры для сканирования QR"
+        })
         Canvas(Modifier.size(144.dp)) {
             val inset = 3.dp.toPx()
             val arm = 25.dp.toPx()

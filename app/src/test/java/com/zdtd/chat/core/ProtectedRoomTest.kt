@@ -103,6 +103,20 @@ class ProtectedRoomTest {
         assertEquals(transparent, transparentOtherRgb)
     }
 
+    @Test
+    fun historyIsBoundToRoomAndRecipient() {
+        val room = ProtectedRoom.create("Тест")
+        val token = ChatProtocol.newId()
+        val guest = "ba".repeat(32)
+        val batch = payload(room.sealHistory(author, guest, token, "signed-wire"))
+        assertEquals(token to "signed-wire", room.openHistory(author, guest, batch))
+        assertNull(room.openHistory(author, "ca".repeat(32), batch))
+        assertNull(ProtectedRoom.create("Другая").openHistory(author, guest, batch))
+        val known = ChatProtocol.newId()
+        assertEquals(token to known, room.openHistory(guest, "", payload(room.sealHistory(guest, "", token, known))))
+        assertNull(room.openHistory(guest, "", payload(room.sealHistory(guest, "", token, "not-a-message-id"))))
+    }
+
     private fun sign(field: RoomMetadataField, stamp: Long, value: String, by: String = author, with: ByteArray = seed) =
         checkNotNull(RoomMetadataChange.sign(room.id, field, stamp, by, value, with))
 

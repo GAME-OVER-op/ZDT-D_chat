@@ -30,6 +30,31 @@ class NetworkConsentTest {
         assertFalse(consent.shouldRequestBatteryExemption())
     }
 
+    @Test fun notificationThemeAndCommunitySettingsPersist() {
+        val app = RuntimeEnvironment.getApplication()
+        val settings = ChatSettings(app)
+        val initial = settings.state.value
+        assertTrue(initial.messages)
+        assertEquals(ChatThemeMode.SYSTEM, initial.theme)
+        assertTrue(initial.communityJoined)
+
+        settings.setMessages(false)
+        settings.setCommunity(false)
+        settings.setTheme(ChatThemeMode.DARK)
+        val updated = ChatSettings(app).state.value
+        assertFalse(updated.messages)
+        assertFalse(updated.communityJoined)
+        assertEquals(ChatThemeMode.DARK, updated.theme)
+
+        settings.setMessages(true)
+        settings.setCommunity(true)
+        settings.setTheme(ChatThemeMode.LIGHT)
+        val restored = ChatSettings(app).state.value
+        assertTrue(restored.messages)
+        assertTrue(restored.communityJoined)
+        assertEquals(ChatThemeMode.LIGHT, restored.theme)
+    }
+
     @Test fun backgroundAndRelaySwitchesAreIndependentAndPersist() {
         val app = RuntimeEnvironment.getApplication()
         val consent = NetworkConsent(app)

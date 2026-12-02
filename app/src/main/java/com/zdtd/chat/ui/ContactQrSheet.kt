@@ -7,21 +7,30 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
+import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import androidx.core.content.FileProvider
 import androidx.core.content.ContextCompat
@@ -50,6 +59,7 @@ internal fun ContactQrSheet(code: String, onDismiss: () -> Unit, onRefresh: () -
     var roomName by remember { mutableStateOf("") }
     var conflict by remember(input) { mutableStateOf(false) }
     var cameraActive by remember { mutableStateOf(false) }
+    var cameraDenied by remember { mutableStateOf(false) }
     var readingGallery by remember { mutableStateOf(false) }
     val qrBitmap = key(code) {
         produceState<Bitmap?>(null) { value = withContext(Dispatchers.Default) { createContactQr(code) } }.value
@@ -93,85 +103,122 @@ internal fun ContactQrSheet(code: String, onDismiss: () -> Unit, onRefresh: () -
         }
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (granted && scanning) cameraActive = true
-        if (!granted) error = "Доступ к камере не предоставлен. Можно выбрать изображение или вставить код."
+        if (granted && scanning) {
+            cameraActive = true
+            cameraDenied = false
+        }
+        if (!granted) {
+            cameraDenied = true
+            error = "Доступ к камере не предоставлен. Разрешите его в Android, выберите изображение или вставьте код."
+        }
     }
+    val permissionDetails = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) { }
     val openCamera: () -> Unit = {
         error = ""
         if (ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
+            cameraDenied = false
             cameraActive = true
         } else permission.launch(Manifest.permission.CAMERA)
     }
-    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).imePadding().padding(horizontal = 20.dp).padding(bottom = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text(if (roomMode) "QR закрытого чата" else "QR-контакт", style = MaterialTheme.typography.headlineSmall)
-            if (!roomMode || code.isNotBlank()) SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-                SegmentedButton(selected = !scanning, onClick = { scanning = false; cameraActive = false; error = "" },
-                    shape = SegmentedButtonDefaults.itemShape(0, 2), label = { Text("Мой QR") })
-                SegmentedButton(selected = scanning, onClick = { scanning = true; error = "" },
-                    shape = SegmentedButtonDefaults.itemShape(1, 2), label = { Text("Сканировать") })
+    ModalBottomSheet(onDismissRequest = onDismiss, sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        containerColor = MaterialTheme.colorScheme.surfaceContainerLow) {
+        Column(Modifier.fillMaxWidth().imePadding().verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Text(if (roomMode) "QR закрытого чата" else "QR-контакт", Modifier.weight(1f).semantics { heading() },
+                    style = MaterialTheme.typography.titleLarge)
+                IconButton(onClick = onDismiss) { Icon(Icons.Filled.Close, "Закрыть") }
+            }
+            if (!roomMode || code.isNotBlank()) InviteModeSelector("Мой QR", "Сканировать", secondSelected = scanning) { scan ->
+                scanning = scan
+                if (!scan) { cameraActive = false; cameraDenied = false }
+                error = ""
             }
             if (!scanning) {
-                Text(if (roomMode) "Этот QR содержит ключ комнаты. Передавайте его только участникам: по нему можно войти и читать чат."
-                    else "Одноразовое приглашение на 10 минут. Для личного чата достаточно одного сканирования на пару телефонов.")
-                ownInvite?.let { invite ->
-                    Text(if (invite.overlayNode != null) "Маршрут Yggdrasil включён: знакомство возможно без брокера."
-                        else "Код без маршрута Yggdrasil. Если брокер недоступен, обновите код после запуска оверлея.",
-                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                }
-                if (image != null) Image(image, if (roomMode) "QR для входа в комнату" else "Одноразовый QR-контакт", Modifier.align(Alignment.CenterHorizontally).size(268.dp).background(Color.White))
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                FilledTonalButton(onClick = {
-                    if (qrBitmap != null) scope.launch {
-                        val uri = withContext(Dispatchers.IO) { shareableContactQr(context, qrBitmap) }
-                        runCatching {
-                            checkNotNull(uri)
-                            context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
-                                type = "image/png"
-                                clipData = ClipData.newUri(context.contentResolver, "Личный QR-контакт", uri)
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                putExtra(Intent.EXTRA_TEXT, code)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }, "Поделиться приглашением"))
-                        }.onFailure { error = "Не удалось отправить QR." }
+                PanelSection(if (roomMode) "Ключ комнаты" else "Одноразовое приглашение") {
+                    Column(Modifier.fillMaxWidth().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Text(if (roomMode) "Этот QR содержит ключ комнаты. Передавайте его только участникам: по нему можно войти и читать чат."
+                            else "Код действует 10 минут. Для личного чата достаточно одного сканирования на пару телефонов.",
+                            style = MaterialTheme.typography.bodyMedium)
+                        if (image != null) Image(image, if (roomMode) "QR для входа в комнату" else "Одноразовый QR-контакт",
+                            Modifier.align(Alignment.CenterHorizontally).widthIn(max = 268.dp).fillMaxWidth().aspectRatio(1f),
+                            filterQuality = FilterQuality.None)
+                        else Text("QR пока недоступен", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        ownInvite?.let { invite ->
+                            Text(if (invite.overlayNode != null) "Маршрут Yggdrasil включён: знакомство возможно без брокера."
+                                else "Код без маршрута Yggdrasil. Если брокер недоступен, обновите код после запуска оверлея.",
+                                style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
-                }, enabled = image != null) { Text("Поделиться") }
-                if (!roomMode) TextButton(onClick = onRefresh) { Text("Новый код") }
+                    PanelDivider()
+                    PanelAction("Поделиться", Icons.Filled.Share, enabled = image != null) {
+                        if (qrBitmap != null) scope.launch {
+                            val uri = withContext(Dispatchers.IO) { shareableContactQr(context, qrBitmap) }
+                            runCatching {
+                                checkNotNull(uri)
+                                context.startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).apply {
+                                    type = "image/png"
+                                    clipData = ClipData.newUri(context.contentResolver, "Личный QR-контакт", uri)
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    putExtra(Intent.EXTRA_TEXT, code)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }, "Поделиться приглашением"))
+                            }.onFailure { error = "Не удалось отправить QR." }
+                        }
+                    }
+                    if (!roomMode) {
+                        PanelDivider()
+                        PanelAction("Новый код", Icons.Filled.Refresh, onClick = onRefresh)
+                    }
                 }
             } else {
-                if (cameraActive) QrCameraWindow(onQr = useScan, onCameraError = {
-                    cameraActive = false
-                    error = "Камера недоступна. Выберите изображение или вставьте код."
-                })
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    OutlinedButton(onClick = { if (cameraActive) cameraActive = false else openCamera() }, enabled = !readingGallery) {
-                        Text(if (cameraActive) "Выключить камеру" else "Камера")
+                PanelSection("Считать QR") {
+                    if (cameraActive) QrCameraWindow(onQr = useScan, onCameraError = {
+                        cameraActive = false
+                        error = "Камера недоступна. Выберите изображение или вставьте код."
+                    })
+                    PanelAction(if (cameraActive) "Выключить камеру" else "Камера", Icons.Filled.CameraAlt, enabled = !readingGallery) {
+                        if (cameraActive) cameraActive = false else openCamera()
                     }
-                    OutlinedButton(onClick = { cameraActive = false; gallery.launch("image/*") }, enabled = !readingGallery) { Text("Из галереи") }
-                }
-                if (readingGallery) LinearProgressIndicator(Modifier.fillMaxWidth())
-                OutlinedTextField(value = input, onValueChange = { input = it.take(2200); error = "" }, singleLine = true,
-                    label = { Text("Код приглашения") }, modifier = Modifier.fillMaxWidth())
-                if (roomCode != null && onJoinRoom != null) {
-                    OutlinedTextField(roomName, { roomName = it.take(48) }, label = { Text("Название на этом устройстве") }, singleLine = true)
-                    Button(onClick = { if (!onJoinRoom(roomName, roomCode)) error = "Не удалось сохранить комнату." },
-                        modifier = Modifier.fillMaxWidth()) { Text("Войти в закрытый чат") }
-                } else if (!roomMode && invitation != null) {
-                    val name = invitation.name.ifBlank { "Участник ZDT-D" }
-                    Text("Контакт: $name · ${invitation.owner.take(12)}…")
-                    Button(onClick = {
-                        if (!onAccept(input)) {
-                            conflict = true
-                            error = "Не удалось добавить контакт. Если это ваш собеседник и старые ключи не совпадают, можно заново связать диалог."
+                    PanelDivider()
+                    PanelAction("Из галереи", Icons.Filled.Image, enabled = !readingGallery) { cameraActive = false; gallery.launch("image/*") }
+                    if (cameraDenied) {
+                        PanelDivider()
+                        PanelAction("Разрешить камеру в Android", Icons.AutoMirrored.Filled.OpenInNew) {
+                            runCatching {
+                                permissionDetails.launch(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                    Uri.fromParts("package", context.packageName, null)))
+                            }.onFailure { error = "Не удалось открыть настройки разрешений." }
                         }
-                    }, modifier = Modifier.fillMaxWidth()) { Text("Подключить личный чат") }
-                    if (conflict && onRepair != null) OutlinedButton(onClick = {
-                        if (!onRepair(input)) error = "Восстановление не выполнено. Проверьте, что код свежий и не ваш собственный."
-                    }) { Text("Заменить мой ключ ключом из этого QR") }
-                } else if (input.isNotBlank() && error.isBlank()) Text("Код недействителен или просрочен.", color = MaterialTheme.colorScheme.error)
+                    }
+                    if (readingGallery) LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                PanelSection(if (input.isBlank()) "Или вставьте код" else "Приглашение") {
+                    Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        OutlinedTextField(value = input, onValueChange = { input = it.take(2200); error = "" }, singleLine = true,
+                            label = { Text("Код приглашения") }, modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.small)
+                        if (roomCode != null && onJoinRoom != null) {
+                            OutlinedTextField(roomName, { roomName = it.take(48) }, label = { Text("Название на этом устройстве") },
+                                singleLine = true, modifier = Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.small)
+                            Button(onClick = { if (!onJoinRoom(roomName, roomCode)) error = "Не удалось сохранить комнату." },
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = MaterialTheme.shapes.small) { Text("Войти в закрытый чат") }
+                        } else if (!roomMode && invitation != null) {
+                            val name = invitation.name.ifBlank { "Участник ZDT-D" }
+                            Text("Контакт: $name · ${invitation.owner.take(12)}…", style = MaterialTheme.typography.titleSmall)
+                            Button(onClick = {
+                                if (!onAccept(input)) {
+                                    conflict = true
+                                    error = "Не удалось добавить контакт. Если это ваш собеседник и старые ключи не совпадают, можно заново связать диалог."
+                                }
+                            }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = MaterialTheme.shapes.small) { Text("Подключить личный чат") }
+                            if (conflict && onRepair != null) OutlinedButton(onClick = {
+                                if (!onRepair(input)) error = "Восстановление не выполнено. Проверьте, что код свежий и не ваш собственный."
+                            }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp), shape = MaterialTheme.shapes.small) { Text("Заменить мой ключ ключом из этого QR") }
+                        } else if (input.isNotBlank() && error.isBlank()) InviteFeedback("Код недействителен или просрочен.", error = true)
+                    }
+                }
             }
-            if (error.isNotEmpty()) Text(error, color = MaterialTheme.colorScheme.error)
+            if (error.isNotEmpty()) InviteFeedback(error, error = true)
         }
     }
 }

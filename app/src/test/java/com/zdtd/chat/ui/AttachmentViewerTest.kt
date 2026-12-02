@@ -3,6 +3,7 @@ package com.zdtd.chat.ui
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.unit.IntSize
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Test
 
 class AttachmentViewerTest {
@@ -25,5 +26,14 @@ class AttachmentViewerTest {
     @Test
     fun viewportNotLaidOutYetDoesNotPan() {
         assertEquals(Offset.Zero, clampPhotoOffset(Offset(14f, 8f), IntSize.Zero, IntSize(100, 100), 3f))
+    }
+
+    @Test
+    fun zoomingOutDropsThePanOffset() {
+        val viewport = IntSize(600, 400)
+        val image = IntSize(1200, 800)
+        val zoomed = clampPhotoOffset(Offset(120f, -90f), viewport, image, 2f)
+        assertNotEquals(Offset.Zero, zoomed)
+        assertEquals(Offset.Zero, clampPhotoOffset(zoomed, viewport, image, 1f))
     }
 }

@@ -6,6 +6,7 @@ import com.zdtd.chat.core.ChatFrame
 import com.zdtd.chat.core.ChatContentCipher
 import com.zdtd.chat.core.ContactInvitation
 import com.zdtd.chat.core.ProtectedRoom
+import com.zdtd.chat.core.ReplyPayload
 import com.zdtd.chat.core.RoomAvatar
 import com.zdtd.chat.core.RoomMetadataChange
 import com.zdtd.chat.core.RoomMetadataField
@@ -24,17 +25,25 @@ import com.zdtd.chat.core.IncomingFrame
 import com.zdtd.chat.core.ForwardedFrame
 import com.zdtd.chat.core.TransportStatus
 import com.zdtd.chat.crypto.Ed25519
+import com.zdtd.chat.store.AttachmentTransferState
+import com.zdtd.chat.store.ChatStore
+import com.zdtd.chat.core.ChatMessage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.setMain
 import org.junit.After
@@ -49,6 +58,8 @@ import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.awt.image.BufferedImage
 import java.io.ByteArrayOutputStream
 import javax.imageio.ImageIO
@@ -74,6 +85,89 @@ class ChatViewModelTest {
     @After
     fun tearDown() {
         Dispatchers.resetMain()
+    }
+
+    @Test
+    fun deferredStartupPublishesRestoredHistoryBeforeReady() = runBlocking {
+        val app = testDevice("deferStartup")
+        val persisted = ChatStore(File(app.filesDir, "zdtd_chat_store.txt"))
+        assertTrue(persisted.addMessage(ChatMessage("existing", "author", "cid", ChatRole.PEER,
+            "История с диска", 10, outgoing = false)))
+        val worker = StandardTestDispatcher()
+        val vm = ChatViewModel(app, deferStartup = true, startupIO = worker)
+        assertEquals(ChatStartup.LOADING, vm.startup.value)
+        assertTrue(vm.uiState.value.messages.isEmpty())
+
+        worker.scheduler.runCurrent()
+
+        assertEquals(ChatStartup.READY, withTimeout(2_000) { vm.startup.first { it != ChatStartup.LOADING } })
+        assertEquals("История с диска", vm.uiState.value.messages.single().text)
+        assertEquals(vm.self, vm.uiState.value.self)
+    }
+
+    @Test
+    fun blockedTransportStopDoesNotBlockCallerOrStartSupersededTransport() = runBlocking {
+        val vm = ChatViewModel(testDevice("transportTransition"))
+        val stopEntered = CompletableDeferred<Unit>()
+        val releaseWorker = CompletableDeferred<Unit>()
+        val releaseStop = CountDownLatch(1)
+        val old = FakeTransport("OLD",
+            onStart = { withContext(NonCancellable) { releaseWorker.await() } },
+            onStop = {
+                stopEntered.complete(Unit)
+                check(releaseStop.await(5, TimeUnit.SECONDS))
+                releaseWorker.complete(Unit)
+            })
+        val skipped = FakeTransport("SKIP")
+        val latest = FakeTransport("LATEST")
+        try {
+            vm.attachTransports(listOf(old))
+            withTimeout(2_000) { while (!old.started) delay(5) }
+            vm.attachTransports(listOf(skipped))
+            withTimeout(2_000) { stopEntered.await() }
+            vm.attachTransports(listOf(latest))
+
+            assertFalse(old.stopped)
+            assertFalse(skipped.started)
+            assertFalse(latest.started)
+
+            releaseStop.countDown()
+            withTimeout(2_000) { while (!latest.started) delay(5) }
+            assertTrue(old.stopped)
+            assertFalse(skipped.started)
+            assertFalse(skipped.stopped)
+        } finally {
+            releaseStop.countDown()
+            releaseWorker.complete(Unit)
+            vm.attachTransports(emptyList())
+        }
+    }
+
+    @Test
+    fun signedPublicReplyPersistsAndCannotQuoteAnotherChat() = runBlocking {
+        val senderApp = testDevice("quoteAlice")
+        val receiverApp = testDevice("quoteBob")
+        val sender = ChatViewModel(senderApp)
+        val receiver = ChatViewModel(receiverApp)
+        val sentFrames = FakeTransport("LAN")
+        val receivedFrames = FakeTransport("LAN")
+        sender.attachTransports(listOf(sentFrames))
+        receiver.attachTransports(listOf(receivedFrames))
+        sender.sendText("Исходное сообщение")
+        awaitSent(sentFrames, "MSG", 1)
+        val original = sentFrames.sent.first { it.type == "MSG" }
+        receivedFrames.deliver(original)
+        assertFalse(sender.sendReply(receiver.self.publicKeyHex, "Не тот чат", original.id))
+        assertTrue(sender.sendReply("general", "Мой ответ", original.id))
+        awaitSent(sentFrames, ReplyPayload.TYPE, 1)
+        val wire = sentFrames.sent.first { it.type == ReplyPayload.TYPE }
+        assertTrue(ChatProtocol.verify(wire))
+        receivedFrames.deliver(wire)
+        assertEquals(original.id, receiver.uiState.value.messages.single { it.id == wire.id }.replyToId)
+        assertEquals("Мой ответ", receiver.uiState.value.messages.single { it.id == wire.id }.text)
+        sender.attachTransports(emptyList())
+        receiver.attachTransports(emptyList())
+        assertEquals(original.id, ChatViewModel(receiverApp).uiState.value.messages.single { it.id == wire.id }.replyToId)
     }
 
     @Test
@@ -765,6 +859,48 @@ class ChatViewModelTest {
     }
 
     @Test
+    fun markActiveConversationReadClearsOnlyActiveConversationUnread() = runBlocking {
+        val vm = ChatViewModel(testDevice("markRead"))
+        val transport = FakeTransport("LAN")
+        vm.attachTransports(listOf(transport))
+        val firstWords = List(12) { "readPeer$it" }
+        val secondWords = List(12) { "otherPeer$it" }
+        val first = signingKey(firstWords)
+        val second = signingKey(secondWords)
+        fun incoming(from: List<String>, id: String, text: String): ChatFrame {
+            val author = signingKey(from)
+            return ChatProtocol.sign(ChatFrame("MSG", AutoConfig.ROOM_ID, id, author,
+                vm.self.publicKeyHex, ChatContentCipher.seal(FieldCodec.encode(listOf(author, text))),
+                System.currentTimeMillis(), ""), seedFor(from))
+        }
+        fun unread(id: String) = vm.uiState.value.conversations.firstOrNull { it.id == id }?.unread ?: -1
+
+        transport.deliver(incoming(firstWords, "read-1", "первое"))
+        transport.deliver(incoming(firstWords, "read-2", "второе"))
+        transport.deliver(incoming(secondWords, "other-1", "другое"))
+        assertEquals(2, unread(first))
+        assertEquals(1, unread(second))
+
+        vm.openConversation(first)
+        assertEquals(0, unread(first))
+        assertEquals(1, unread(second))
+
+        // Отметка прочитанного пишется с текущим временем: новые кадры должны быть позже неё.
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(50))
+        transport.deliver(incoming(firstWords, "read-3", "третье"))
+        transport.deliver(incoming(firstWords, "read-4", "четвёртое"))
+        transport.deliver(incoming(secondWords, "other-2", "ещё другое"))
+        assertEquals(2, unread(first))
+        assertEquals(2, unread(second))
+
+        org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofMillis(50))
+        vm.markActiveConversationRead()
+        assertEquals(0, unread(first))
+        assertEquals(2, unread(second))
+        vm.attachTransports(emptyList())
+    }
+
+    @Test
     fun leavingCommunityStopsPublicTrafficButKeepsPrivateMessagesAndLocalHistory() = runBlocking {
         val app = testDevice("subscription")
         val vm = ChatViewModel(app)
@@ -941,8 +1077,153 @@ class ChatViewModelTest {
         runBlocking { alternate.deliver(forged) }
         assertFalse(sender.uiState.value.messages.single { it.id == outgoing.id }.delivery == "DELIVERED")
 
+        val receiverSeed = seedFor(List(12) { "fileReceiver$it" })
+        val legacyReceipt = com.zdtd.chat.core.AttachmentWire.receipt(outgoing.id.removePrefix("file-"))
+        val mismatched = ChatProtocol.sign(receipt.copy(id = ChatProtocol.newId(), text = ChatContentCipher.seal(legacyReceipt)), receiverSeed)
+        runBlocking { alternate.deliver(mismatched) }
+        assertFalse(sender.uiState.value.messages.single { it.id == outgoing.id }.delivery == "DELIVERED")
+
         runBlocking { alternate.deliver(receipt) }
         awaitDelivery(sender, outgoing.id, "DELIVERED")
+    }
+
+    @Test fun fileRecoversWhenTransportRejectsAChunkAfterPartialDelivery() {
+        val sender = ChatViewModel(testDevice("partialFileSender"))
+        val recipientApp = testDevice("partialFileReceiver")
+        val receiver = ChatViewModel(recipientApp)
+        val wire = com.zdtd.chat.core.AttachmentWire
+        val acceptRepairFrames = java.util.concurrent.atomic.AtomicBoolean()
+        val outbound = FakeTransport("MQTT", fileAccepted = { frame ->
+            wire.decodePart(checkNotNull(ChatContentCipher.open(frame.text)))?.index != 1 ||
+                acceptRepairFrames.get()
+        })
+        val inbound = FakeTransport("INCOMING")
+        sender.attachTransports(listOf(outbound))
+        receiver.attachTransports(listOf(inbound))
+        sender.openConversation(receiver.self.publicKeyHex)
+        receiver.openConversation(sender.self.publicKeyHex)
+        try {
+            val bytes = ByteArray(36_000) { it.toByte() }
+            val source = File(recipientApp.filesDir, "partial.bin").apply { writeBytes(bytes) }
+            sender.sendFile(android.net.Uri.fromFile(source), receiver.self.publicKeyHex)
+            awaitSent(outbound, "FILE", 3)
+            val attempted = outbound.sent.filter { it.type == "FILE" }.take(3)
+            assertTrue(wire.decodeControl(checkNotNull(ChatContentCipher.open(attempted[2].text))) is
+                com.zdtd.chat.core.AttachmentWire.Control.Check)
+            runBlocking { inbound.deliver(attempted[0]); inbound.deliver(attempted[2]) }
+            awaitSent(inbound, "FILE", 1)
+            acceptRepairFrames.set(true)
+            runBlocking { outbound.deliver(inbound.sent.first { it.type == "FILE" }) }
+            awaitSent(outbound, "FILE", 5)
+            val resent = outbound.sent.filter { it.type == "FILE" }.drop(3).take(2)
+            assertEquals(listOf(1, 2), resent.map { wire.decodePart(checkNotNull(ChatContentCipher.open(it.text)))?.index })
+            runBlocking { resent.forEach { inbound.deliver(it) } }
+            val received = receiver.uiState.value.messages.single { it.attachment != null }
+            org.junit.Assert.assertArrayEquals(bytes, File(received.attachment!!.localPath).readBytes())
+            awaitSent(inbound, "FILE", 2)
+            runBlocking { outbound.deliver(inbound.sent.filter { it.type == "FILE" }[1]) }
+            awaitDelivery(sender, sender.uiState.value.messages.single { it.attachment != null }.id, "DELIVERED")
+        } finally {
+            sender.attachTransports(emptyList()); receiver.attachTransports(emptyList())
+        }
+    }
+
+    @Test fun openRoomRecoversSignedRecentMessagesWithoutPublicSubscription() {
+        val author = ChatViewModel(testDevice("roomHistoryAuthor"))
+        val guestApp = testDevice("roomHistoryGuest")
+        com.zdtd.chat.service.ChatSettings(guestApp).setCommunity(false)
+        val guest = ChatViewModel(guestApp)
+        val outgoing = FakeTransport("AUTHOR")
+        val incoming = FakeTransport("GUEST")
+        author.attachTransports(listOf(outgoing))
+        guest.attachTransports(listOf(incoming))
+        try {
+            val room = checkNotNull(author.createRoom("Команда"))
+            assertTrue(author.sendRoomText(room, "Отправлено до подключения гостя"))
+            assertEquals(room, guest.joinRoom("Команда", checkNotNull(author.roomInvite(room))))
+            guest.openConversation(room)
+            awaitSent(incoming, ProtectedRoom.HISTORY_TYPE, 1)
+            val request = incoming.sent.first { it.type == ProtectedRoom.HISTORY_TYPE }
+            runBlocking { outgoing.deliver(request) }
+            awaitSent(outgoing, ProtectedRoom.HISTORY_TYPE, 1)
+            val answer = outgoing.sent.first { it.type == ProtectedRoom.HISTORY_TYPE }
+            assertEquals(guest.self.publicKeyHex, answer.toKeyHex)
+            runBlocking { incoming.deliver(answer); incoming.deliver(answer) }
+            assertEquals(listOf("Отправлено до подключения гостя"), guest.uiState.value.messages.map { it.text })
+            assertEquals("SYNCED", guest.uiState.value.messages.single().delivery)
+        } finally {
+            author.attachTransports(emptyList()); guest.attachTransports(emptyList())
+        }
+    }
+
+    @Test fun privateFileRepairsTheMissingFinalPartWithoutReplayingTheWholeTransfer() {
+        val sender = ChatViewModel(testDevice("repairFileSender"))
+        val receiverApp = testDevice("repairFileReceiver")
+        val receiver = ChatViewModel(receiverApp)
+        val outgoing = FakeTransport("MQTT")
+        val incoming = FakeTransport("INCOMING")
+        sender.attachTransports(listOf(outgoing))
+        receiver.attachTransports(listOf(incoming))
+        sender.openConversation(receiver.self.publicKeyHex)
+        receiver.openConversation(sender.self.publicKeyHex)
+        val bytes = ByteArray(32_001) { it.toByte() }
+        val source = File(receiverApp.filesDir, "repair.bin").apply { writeBytes(bytes) }
+        sender.sendFile(android.net.Uri.fromFile(source), receiver.self.publicKeyHex)
+
+        awaitSent(outgoing, "FILE", 3)
+        val initialParts = outgoing.sent.filter { it.type == "FILE" }.take(3)
+        val message = sender.uiState.value.messages.single { it.attachment != null }
+        assertEquals(3, message.attachment?.chunksTotal)
+        runBlocking {
+            incoming.deliver(initialParts[1])
+            incoming.deliver(initialParts[0])
+            incoming.deliver(initialParts[0])
+        }
+        assertTrue(receiver.uiState.value.messages.single { it.attachment != null }.attachment!!.localPath.isEmpty())
+        assertFalse(incoming.sent.any { it.type == "FILE" })
+        awaitDelivery(sender, message.id, "WAIT_ACK")
+
+        awaitSent(outgoing, "FILE", 4)
+        runBlocking { incoming.deliver(outgoing.sent.filter { it.type == "FILE" }[3]) }
+        awaitSent(incoming, "FILE", 1)
+        val missing = incoming.sent.single { it.type == "FILE" }
+        val feedback = com.zdtd.chat.core.AttachmentWire.decodeControl(checkNotNull(ChatContentCipher.open(missing.text)))
+            as com.zdtd.chat.core.AttachmentWire.Control.Missing
+        assertEquals(1, feedback.parts.cardinality())
+        assertTrue(feedback.parts[2])
+        runBlocking { outgoing.deliver(missing) }
+        awaitSent(outgoing, "FILE", 5)
+        runBlocking { incoming.deliver(outgoing.sent.filter { it.type == "FILE" }[4]) }
+
+        val received = receiver.uiState.value.messages.single { it.attachment != null }
+        val wireId = message.id.removePrefix("file-")
+        assertEquals("file-" + AutoConfig.sha256Hex("attachment:${sender.self.publicKeyHex}:${receiver.self.publicKeyHex}:$wireId").take(32), received.id)
+        org.junit.Assert.assertArrayEquals(bytes, File(received.attachment!!.localPath).readBytes())
+        awaitSent(incoming, "FILE", 2)
+        runBlocking { outgoing.deliver(incoming.sent.filter { it.type == "FILE" }[1]) }
+        awaitDelivery(sender, message.id, "DELIVERED")
+        sender.attachTransports(emptyList()); receiver.attachTransports(emptyList())
+    }
+
+    @Test fun signedCorruptFileCanNeverReceivePositiveAcknowledgement() {
+        val receiver = ChatViewModel(testDevice("corruptFileReceiver"))
+        val transport = FakeTransport("INCOMING")
+        receiver.attachTransports(listOf(transport))
+        val words = List(12) { "corruptFileSender$it" }
+        receiver.openConversation(signingKey(words))
+        val bytes = byteArrayOf(1, 2, 3)
+        val wire = com.zdtd.chat.core.AttachmentWire
+        val manifest = wire.v2Manifest(ChatProtocol.newId(), "bad.bin", "application/octet-stream", bytes.size, "0".repeat(64))
+        val frame = ChatProtocol.sign(ChatFrame("FILE", AutoConfig.ROOM_ID, ChatProtocol.newId(), signingKey(words),
+            receiver.self.publicKeyHex, ChatContentCipher.seal(wire.encodePart(manifest, 0, bytes)), System.currentTimeMillis(), ""), seedFor(words))
+        runBlocking { transport.deliver(frame) }
+        val saved = receiver.uiState.value.messages.single { it.attachment != null }.attachment!!
+        assertTrue(saved.localPath.isEmpty())
+        assertTrue(saved.warning.isNotEmpty())
+        awaitSent(transport, "FILE", 1)
+        val reply = checkNotNull(ChatContentCipher.open(transport.sent.single { it.type == "FILE" }.text))
+        assertEquals(com.zdtd.chat.core.AttachmentWire.Control.Rejected(manifest.reference), wire.decodeControl(reply))
+        receiver.attachTransports(emptyList())
     }
 
     @Test fun qrCanConfigureOnlyItsFirstRecipientAndStillNeedsProof() {
@@ -963,6 +1244,343 @@ class ChatViewModelTest {
         assertTrue(vm.uiState.value.conversations.none { it.id == second.fromKeyHex })
         val exported = ConversationCipher.importKey(checkNotNull(vm.shareConversationKey(first.fromKeyHex)))
         org.junit.Assert.assertArrayEquals(invitation.keyFor(first.fromKeyHex), exported)
+    }
+
+    @Test fun historyRequestIsSentAgainShortlyAfterTransportSwitch() {
+        val vm = ChatViewModel(testDevice("historySwitch"))
+        val first = FakeTransport("ROUTE-1")
+        val second = FakeTransport("ROUTE-2")
+        try {
+            vm.attachTransports(listOf(first))
+            awaitSent(first, "HISTORY_REQ", 1, 5_000L)
+            vm.attachTransports(listOf(second))
+            // Прежний код глушил HISTORY_REQ на 120 с после смены маршрута.
+            awaitSent(second, "HISTORY_REQ", 1, 5_000L)
+        } finally {
+            vm.attachTransports(emptyList())
+        }
+    }
+
+    @Test fun roomHistoryRetriesFallBackToSlowBoundedInterval() {
+        val vm = ChatViewModel(testDevice("roomRetry"))
+        val transport = FakeTransport("LAN")
+        try {
+            vm.attachTransports(listOf(transport))
+            val room = checkNotNull(vm.createRoom("Повторы"))
+            vm.openConversation(room)
+            Thread.sleep(2_200L)
+            val frames = transport.sent.count { it.type == "ROOM_MSG" || it.type == ProtectedRoom.HISTORY_TYPE }
+            assertTrue(frames in 2..8) // короткий burst, а не кадры каждые 4 секунды
+        } finally {
+            vm.attachTransports(emptyList())
+        }
+    }
+
+    @Test fun historyVotesNeverGrowWithoutBound() {
+        val vm = ChatViewModel(testDevice("historyVotes"))
+        val field = ChatViewModel::class.java.getDeclaredField("historyVotes").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val votes = field.get(vm) as java.util.concurrent.ConcurrentHashMap<String,
+            java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>>
+        val remember = ChatViewModel::class.java.getDeclaredMethod("rememberHistoryVote",
+            String::class.java, String::class.java, String::class.java).apply { isAccessible = true }
+        repeat(700) { index ->
+            remember.invoke(vm, "message-$index", "wire-${index % 3}", "voter-${index % 7}")
+        }
+        assertEquals(512, votes.size)
+        assertTrue(votes.values.all { it.size <= 16 })
+        assertTrue(votes.values.flatMap { it.values }.all { it.size <= 64 })
+    }
+
+    @Test fun validBackupKeyRestoresProofAfterMainFileIsLost() {
+        val app = testDevice("keyBackup")
+        val vm = ChatViewModel(app)
+        val words = List(12) { "backupkey$it" }
+        val peer = signingKey(words)
+        val key = ConversationCipher.generateKey()
+        assertTrue(vm.setConversationKey(peer, ConversationCipher.exportKey(key)))
+        val keyFile = File(app.filesDir, "keys/$peer.key")
+        val backup = File(app.filesDir, "keys/$peer.key.bak")
+        assertTrue(keyFile.isFile)
+        backup.writeBytes(keyFile.readBytes())
+        assertTrue(keyFile.delete())
+        vm.attachTransports(emptyList())
+
+        val restored = ChatViewModel(app)
+        val transport = FakeTransport("LAN")
+        restored.attachTransports(listOf(transport))
+        val token = ChatProtocol.newId()
+        val query = ChatProtocol.sign(ChatFrame(ConversationKeySync.QUERY, AutoConfig.ROOM_ID, ChatProtocol.newId(),
+            peer, restored.self.publicKeyHex, token, System.currentTimeMillis(), ""), seedFor(words))
+        runBlocking { transport.deliver(query) }
+        awaitSent(transport, ConversationKeySync.REPLY, 1)
+        val reply = transport.sent.single { it.type == ConversationKeySync.REPLY }
+        assertEquals(listOf(token, ConversationKeySync.makeProof(key, AutoConfig.ROOM_ID, token, peer,
+            restored.self.publicKeyHex)), FieldCodec.decode(reply.text, 2))
+        restored.attachTransports(emptyList())
+    }
+
+    @Test fun brokenBackupKeyRemainsLocalKeyError() {
+        val app = testDevice("brokenBackup")
+        val vm = ChatViewModel(app)
+        val words = List(12) { "brokenkey$it" }
+        val peer = signingKey(words)
+        assertTrue(vm.setConversationKey(peer, ConversationCipher.exportKey(ConversationCipher.generateKey())))
+        vm.attachTransports(emptyList())
+        val backup = File(app.filesDir, "keys/$peer.key.bak")
+        File(app.filesDir, "keys/$peer.key").delete()
+        backup.writeText("not-a-key")
+
+        val restored = ChatViewModel(app)
+        val transport = FakeTransport("LAN")
+        restored.attachTransports(listOf(transport))
+        val token = ChatProtocol.newId()
+        val query = ChatProtocol.sign(ChatFrame(ConversationKeySync.QUERY, AutoConfig.ROOM_ID, ChatProtocol.newId(),
+            peer, restored.self.publicKeyHex, token, System.currentTimeMillis(), ""), seedFor(words))
+        runBlocking { transport.deliver(query) }
+        awaitSent(transport, ConversationKeySync.REPLY, 1)
+        val reply = transport.sent.single { it.type == ConversationKeySync.REPLY }
+        assertEquals(listOf(token, ConversationKeySync.NO_KEY), FieldCodec.decode(reply.text, 2))
+        assertEquals(ConversationSecurity.LOCAL_KEY_ERROR,
+            restored.uiState.value.conversations.single { it.id == peer }.security)
+        restored.attachTransports(emptyList())
+    }
+
+    @Test fun privateFileReactionIsFoundByBothSidesWithDifferentIds() {
+        val sender = ChatViewModel(testDevice("reactPrivateSender"))
+        val receiverApp = testDevice("reactPrivateReceiver")
+        val receiver = ChatViewModel(receiverApp)
+        val out = FakeTransport("OUT")
+        val inbound = FakeTransport("IN")
+        try {
+            sender.attachTransports(listOf(out))
+            receiver.attachTransports(listOf(inbound))
+            sender.openConversation(receiver.self.publicKeyHex)
+            receiver.openConversation(sender.self.publicKeyHex)
+            val source = File(receiverApp.cacheDir, "react-private.bin").apply { writeBytes(ByteArray(1_000)) }
+            sender.sendFile(android.net.Uri.fromFile(source), receiver.self.publicKeyHex)
+            awaitSent(out, "FILE", 1)
+            runBlocking { inbound.deliver(out.sent.first { it.type == "FILE" }) }
+            val receivedId = receiver.uiState.value.messages.single { it.attachment != null }.id
+            val sentId = sender.uiState.value.messages.single { it.attachment != null }.id
+            assertTrue(receivedId != sentId)
+
+            receiver.react(receivedId, "🔥")
+            awaitSent(inbound, "REACTION", 1)
+            runBlocking { out.deliver(inbound.sent.first { it.type == "REACTION" }) }
+            assertTrue(sender.uiState.value.messages.single { it.id == sentId }
+                .reactions.any { it.emoji == "🔥" && it.authorKeyHex == receiver.self.publicKeyHex })
+
+            sender.react(sentId, "👍")
+            awaitSent(out, "REACTION", 1)
+            runBlocking { inbound.deliver(out.sent.first { it.type == "REACTION" }) }
+            assertTrue(receiver.uiState.value.messages.single { it.id == receivedId }
+                .reactions.any { it.emoji == "👍" && it.authorKeyHex == sender.self.publicKeyHex })
+        } finally {
+            sender.attachTransports(emptyList()); receiver.attachTransports(emptyList())
+        }
+    }
+
+    @Test fun generalFileReactionIsFoundByBothSidesWithDifferentIds() {
+        val sender = ChatViewModel(testDevice("reactGeneralSender"))
+        val receiverApp = testDevice("reactGeneralReceiver")
+        val receiver = ChatViewModel(receiverApp)
+        val out = FakeTransport("OUT")
+        val inbound = FakeTransport("IN")
+        try {
+            sender.attachTransports(listOf(out))
+            receiver.attachTransports(listOf(inbound))
+            val source = File(receiverApp.cacheDir, "react-general.bin").apply { writeBytes(ByteArray(1_000)) }
+            sender.sendFile(android.net.Uri.fromFile(source))
+            awaitSent(out, "FILE", 1)
+            runBlocking { inbound.deliver(out.sent.first { it.type == "FILE" }) }
+            val receivedId = receiver.uiState.value.messages.single { it.attachment != null }.id
+            val sentId = sender.uiState.value.messages.single { it.attachment != null }.id
+            assertTrue(receivedId != sentId)
+
+            receiver.react(receivedId, "🔥")
+            awaitSent(inbound, "REACTION", 1)
+            runBlocking { out.deliver(inbound.sent.first { it.type == "REACTION" }) }
+            assertTrue(sender.uiState.value.messages.single { it.id == sentId }
+                .reactions.any { it.emoji == "🔥" && it.authorKeyHex == receiver.self.publicKeyHex })
+
+            sender.react(sentId, "👍")
+            awaitSent(out, "REACTION", 1)
+            runBlocking { inbound.deliver(out.sent.first { it.type == "REACTION" }) }
+            assertTrue(receiver.uiState.value.messages.single { it.id == receivedId }
+                .reactions.any { it.emoji == "👍" && it.authorKeyHex == sender.self.publicKeyHex })
+        } finally {
+            sender.attachTransports(emptyList()); receiver.attachTransports(emptyList())
+        }
+    }
+
+    @Test fun partialOutgoingFileResumesAfterRestartAndSendsOnlyMissingParts() {
+        val senderApp = testDevice("resumeSender")
+        val sender = ChatViewModel(senderApp)
+        val receiverApp = testDevice("resumeReceiver")
+        val receiver = ChatViewModel(receiverApp)
+        val wire = com.zdtd.chat.core.AttachmentWire
+        val outbound = FakeTransport("OUT", fileAccepted = { frame ->
+            val part = wire.decodePart(checkNotNull(ChatContentCipher.open(frame.text)))
+            part == null || part.index == 0
+        })
+        val inbound = FakeTransport("IN")
+        try {
+            sender.attachTransports(listOf(outbound))
+            receiver.attachTransports(listOf(inbound))
+            sender.openConversation(receiver.self.publicKeyHex)
+            receiver.openConversation(sender.self.publicKeyHex)
+            val bytes = ByteArray(32_001) { it.toByte() }
+            val source = File(receiverApp.filesDir, "resume.bin").apply { writeBytes(bytes) }
+            sender.sendFile(android.net.Uri.fromFile(source), receiver.self.publicKeyHex)
+
+            awaitSent(outbound, "FILE", 2)
+            runBlocking { inbound.deliver(outbound.sent.first { it.type == "FILE" }) }
+            // Получатель сообщает пропуски только в ответ на Check после неудачной записи части.
+            awaitSent(outbound, "FILE", 3)
+            runBlocking { inbound.deliver(outbound.sent.filter { it.type == "FILE" }[2]) }
+            awaitSent(inbound, "FILE", 1)
+            runBlocking { outbound.deliver(inbound.sent.first { it.type == "FILE" }) }
+            sender.attachTransports(emptyList())
+            runBlocking { delay(300) }
+
+            val restored = ChatViewModel(senderApp)
+            val resumed = FakeTransport("RESUMED")
+            restored.attachTransports(listOf(resumed))
+            awaitSent(resumed, "FILE", 1)
+            val probe = resumed.sent.first { it.type == "FILE" }
+            assertTrue(wire.decodeControl(checkNotNull(ChatContentCipher.open(probe.text))) is
+                com.zdtd.chat.core.AttachmentWire.Control.Check)
+            // Ответы на parts:<id> ограничены 1 с. SystemClock в Robolectric виртуальный:
+            // delay() реальное время не двигает, поэтому перематываем часы явно.
+            org.robolectric.shadows.ShadowSystemClock.advanceBy(java.time.Duration.ofSeconds(2))
+            runBlocking { inbound.deliver(probe) }
+            awaitSent(inbound, "FILE", 2)
+            runBlocking { resumed.deliver(inbound.sent.last { it.type == "FILE" }) }
+            awaitSent(resumed, "FILE", 3)
+            val resent = resumed.sent.filter { it.type == "FILE" }.drop(1)
+            assertEquals(listOf(1, 2), resent.map { wire.decodePart(checkNotNull(ChatContentCipher.open(it.text)))?.index })
+            runBlocking { resent.forEach { inbound.deliver(it) } }
+            val completed = receiver.uiState.value.messages.single { it.attachment != null }
+            org.junit.Assert.assertArrayEquals(bytes, File(completed.attachment!!.localPath).readBytes())
+            restored.attachTransports(emptyList())
+        } finally {
+            sender.attachTransports(emptyList()); receiver.attachTransports(emptyList())
+        }
+    }
+
+    @Test fun restartedReceiverAnswersCheckFromPersistedParts() {
+        val senderWords = List(12) { "checkSender$it" }
+        val sender = ChatViewModel(testDevice("checkSender"))
+        val receiverApp = testDevice("checkReceiver")
+        val receiver = ChatViewModel(receiverApp)
+        val outbound = FakeTransport("OUT")
+        val inbound = FakeTransport("IN")
+        val wire = com.zdtd.chat.core.AttachmentWire
+        try {
+            sender.attachTransports(listOf(outbound))
+            receiver.attachTransports(listOf(inbound))
+            sender.openConversation(receiver.self.publicKeyHex)
+            receiver.openConversation(sender.self.publicKeyHex)
+            val source = File(receiverApp.filesDir, "check.bin").apply { writeBytes(ByteArray(32_001)) }
+            sender.sendFile(android.net.Uri.fromFile(source), receiver.self.publicKeyHex)
+            awaitSent(outbound, "FILE", 1)
+            runBlocking { inbound.deliver(outbound.sent.first { it.type == "FILE" }) }
+            runBlocking { delay(200) }
+            receiver.attachTransports(emptyList())
+
+            val restored = ChatViewModel(receiverApp)
+            val resumed = FakeTransport("IN2")
+            restored.attachTransports(listOf(resumed))
+            val part = checkNotNull(wire.decodePart(checkNotNull(ChatContentCipher.open(outbound.sent.first { it.type == "FILE" }.text))))
+            val check = wire.encodeControl(com.zdtd.chat.core.AttachmentWire.Control.Check(part.manifest.reference))
+            val frame = ChatProtocol.sign(ChatFrame("FILE", AutoConfig.ROOM_ID, ChatProtocol.newId(),
+                sender.self.publicKeyHex, restored.self.publicKeyHex, ChatContentCipher.seal(check),
+                System.currentTimeMillis(), ""), seedFor(senderWords))
+            runBlocking { resumed.deliver(frame) }
+            awaitSent(resumed, "FILE", 1)
+            val answer = wire.decodeControl(checkNotNull(ChatContentCipher.open(resumed.sent.single { it.type == "FILE" }.text)))
+                as com.zdtd.chat.core.AttachmentWire.Control.Missing
+            assertEquals(setOf(1, 2), (0 until part.manifest.total).filter { answer.parts[it] }.toSet())
+            restored.attachTransports(emptyList())
+        } finally {
+            sender.attachTransports(emptyList()); receiver.attachTransports(emptyList())
+        }
+    }
+
+    @Test fun roomHistoryCanReturnAnotherMembersSignedMessages() {
+        val author = ChatViewModel(testDevice("roomRelayAuthor"))
+        val member = ChatViewModel(testDevice("roomRelayMember"))
+        val guest = ChatViewModel(testDevice("roomRelayGuest"))
+        val authorOut = FakeTransport("AUTHOR")
+        val memberOut = FakeTransport("MEMBER")
+        val guestIn = FakeTransport("GUEST")
+        try {
+            author.attachTransports(listOf(authorOut))
+            member.attachTransports(listOf(memberOut))
+            guest.attachTransports(listOf(guestIn))
+            val room = checkNotNull(author.createRoom("История команды"))
+            assertEquals(room, member.joinRoom("История команды", checkNotNull(author.roomInvite(room))))
+            assertEquals(room, guest.joinRoom("История команды", checkNotNull(author.roomInvite(room))))
+            assertTrue(author.sendRoomText(room, "от автора"))
+            assertTrue(member.sendRoomText(room, "от участника"))
+            awaitSent(memberOut, "ROOM_MSG", 1)
+            runBlocking { memberOut.sent.filter { it.type == "ROOM_MSG" }.forEach { authorOut.deliver(it) } }
+
+            guest.openConversation(room)
+            awaitSent(guestIn, ProtectedRoom.HISTORY_TYPE, 1)
+            val request = guestIn.sent.first { it.type == ProtectedRoom.HISTORY_TYPE }
+            runBlocking { authorOut.deliver(request); memberOut.deliver(request) }
+
+            fun answerFrom(transport: FakeTransport): ChatFrame {
+                val deadline = System.currentTimeMillis() + 4_000L
+                do {
+                    transport.sent.firstOrNull {
+                        it.type == ProtectedRoom.HISTORY_TYPE && it.toKeyHex == guest.self.publicKeyHex
+                    }?.let { return it }
+                    Thread.sleep(50)
+                } while (System.currentTimeMillis() < deadline)
+                error("История комнаты не отправлена")
+            }
+            val answer = answerFrom(authorOut)
+            runBlocking { guestIn.deliver(answer) }
+            val texts = guest.uiState.value.messages.map { it.text }
+            assertTrue(texts.contains("от автора"))
+            assertTrue(texts.contains("от участника"))
+        } finally {
+            author.attachTransports(emptyList()); member.attachTransports(emptyList()); guest.attachTransports(emptyList())
+        }
+    }
+
+    @Test fun tamperedTransferStateIsNotResumedAfterRestart() {
+        val app = testDevice("tamperSender")
+        val peer = ChatViewModel(testDevice("tamperPeer")).self.publicKeyHex
+        val wire = com.zdtd.chat.core.AttachmentWire
+        val id = ChatProtocol.newId()
+        val bytes = ByteArray(1_000) { it.toByte() }
+        val file = File(app.filesDir, "attachments/$id/payload").apply {
+            parentFile?.mkdirs()
+            writeBytes(bytes)
+        }
+        val digest = wire.sha256(file.inputStream())
+        val store = ChatStore(File(app.filesDir, "zdtd_chat_store.txt"))
+        store.addMessage(ChatMessage("file-$id", peer, "", ChatRole.PEER, "", System.currentTimeMillis(),
+            outgoing = true, delivery = "FAILED", conversationId = peer,
+            attachment = com.zdtd.chat.core.ChatAttachment(id, "x.bin", "application/octet-stream",
+                bytes.size.toLong(), 1, localPath = file.absolutePath, sha256 = digest)))
+        store.recordAttachmentTransfer(AttachmentTransferState(id, file.absolutePath, "0".repeat(64), 1, peer,
+            java.util.BitSet().apply { set(0) }, outgoing = true))
+        store.close()
+
+        val vm = ChatViewModel(app)
+        val transport = FakeTransport("OUT")
+        try {
+            vm.attachTransports(listOf(transport))
+            runBlocking { delay(400) }
+            assertTrue(transport.sent.none { it.type == "FILE" })
+        } finally {
+            vm.attachTransports(emptyList())
+        }
     }
 
     private fun awaitSent(transport: FakeTransport, type: String, count: Int, timeoutMs: Long = 4000L) {
@@ -1007,13 +1625,16 @@ class ChatViewModelTest {
     private fun signingKey(words: List<String>): String =
         Ed25519.publicKeyFromSeed(seedFor(words)).joinToString("") { "%02x".format(it) }
 
-    private class FakeTransport(override val name: String, private val acceptFiles: Boolean = true) : ChatTransport {
+    private class FakeTransport(override val name: String, private val acceptFiles: Boolean = true,
+                                private val onStart: suspend () -> Unit = {},
+                                private val onStop: () -> Unit = {},
+                                private val fileAccepted: ((ChatFrame) -> Boolean)? = null) : ChatTransport {
         private val incomingFrames = Channel<Pair<IncomingFrame, CompletableDeferred<Unit>>>(Channel.BUFFERED)
         private val statusFlow = MutableStateFlow(TransportStatus(name, true, "тест"))
 
         val sent = CopyOnWriteArrayList<ChatFrame>()
-        var started: Boolean = false
-        var stopped: Boolean = false
+        @Volatile var started: Boolean = false
+        @Volatile var stopped: Boolean = false
 
         override val incoming: Flow<IncomingFrame> = flow {
             for ((frame, handled) in incomingFrames) {
@@ -1025,15 +1646,17 @@ class ChatViewModelTest {
 
         override suspend fun start() {
             started = true
+            onStart()
         }
 
         override fun stop() {
+            onStop()
             stopped = true
         }
 
         override suspend fun send(frame: ChatFrame): Boolean {
             sent.add(frame)
-            return frame.type != "FILE" || acceptFiles
+            return frame.type != "FILE" || (fileAccepted?.invoke(frame) ?: acceptFiles)
         }
 
         suspend fun deliver(frame: ChatFrame) {

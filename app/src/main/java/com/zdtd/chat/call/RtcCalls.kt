@@ -267,14 +267,14 @@ internal class RtcCalls(
                     }
                 }
             }, ice = { candidate ->
-                if (active() && p.candidates.size < 12 && p.candidates.add(candidate) && p.lastDescription != null) sendIce(s, p, candidate)
+                if (active() && addIceCandidate(p.candidates, candidate) && p.lastDescription != null) sendIce(s, p, candidate)
             }, status = { link ->
                 if (active()) {
                     p.state = link
                     if (link == RtcLink.DISCONNECTED) { if (p.disconnectedAt == null) p.disconnectedAt = now() }
                     else if (link == RtcLink.CONNECTED) p.disconnectedAt = null
                     if (link == RtcLink.CONNECTED) { s.wasConnected = true; s.note = "" }
-                    if (link == RtcLink.FAILED && !s.group) finish("Прямой UDP-маршрут недоступен. TURN не настроен.", notify = true)
+                    if (link == RtcLink.FAILED && !s.group) finish("Не найден прямой маршрут UDP или TCP. Сервер ретрансляции звонков не настроен.", notify = true)
                     else publish(s)
                 }
             }, video = { track -> if (active()) { p.video = track; publish(s) } })
@@ -308,7 +308,7 @@ internal class RtcCalls(
                 return
             }
             if (!s.wasConnected && clock - s.since > 44_000) {
-                finish(if (s.phase == CallPhase.JOINED) "Прямой UDP-маршрут не установился. TURN не настроен."
+                finish(if (s.phase == CallPhase.JOINED) "Не найден прямой маршрут UDP или TCP. Сервер ретрансляции звонков не настроен."
                     else "Собеседник не ответил", notify = true)
                 return
             }
@@ -327,6 +327,17 @@ internal class RtcCalls(
 
     private fun sendIce(s: Session, p: Participant, ice: CallIce) {
         send(p.key, CallSignal(s.channel, s.call, s.tag, p.tag, CallAction.ICE, ice.encode()))
+    }
+
+    private fun addIceCandidate(candidates: MutableSet<CallIce>, ice: CallIce): Boolean {
+        if (CallIce.decode(ice.encode()) == null) return false
+        // Reserve slots for server-reflexive or TCP candidates that arrive after LAN candidates.
+        fun family(candidate: CallIce) = candidate.value.split(' ', limit = 9).let { parts ->
+            if (parts[2].equals("tcp", ignoreCase = true)) "tcp" else if (parts[7] == "host") "udp-host" else "udp-reflexive"
+        }
+        val type = family(ice)
+        val limit = if (type == "tcp") 8 else 6
+        return candidates.count { family(it) == type } < limit && candidates.add(ice)
     }
 
     private fun emit(s: Session, peer: String, kind: CallAction, target: String = "") {

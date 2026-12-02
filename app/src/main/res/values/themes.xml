@@ -1,8 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <style name="ZDTChatTheme" parent="@android:style/Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">#FCFCFF</item>
-        <item name="android:statusBarColor">#FCFCFF</item>
+        <item name="android:windowBackground">#F0F4F7</item>
+        <item name="android:statusBarColor">#F0F4F7</item>
+        <item name="android:navigationBarColor">#F0F4F7</item>
+        <item name="android:windowLightNavigationBar">true</item>
         <item name="android:windowLightStatusBar">true</item>
     </style>
 </resources>

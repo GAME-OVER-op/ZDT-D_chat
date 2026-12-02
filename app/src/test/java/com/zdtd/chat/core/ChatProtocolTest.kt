@@ -144,9 +144,13 @@ class ChatProtocolTest {
         assertEquals(4000, shortLimit)
         assertEquals(150000, longLimit)
 
-        for (type in listOf("MSG", "HELLO", "ACK", "REACTION")) {
+        for (type in listOf("HELLO", "ACK", "REACTION")) {
             assertTrue(type, ChatProtocol.verify(ChatProtocol.sign(unsignedFrame(type = type, text = "x".repeat(shortLimit)), seed)))
             assertFalse(type, ChatProtocol.verify(ChatProtocol.sign(unsignedFrame(type = type, text = "x".repeat(shortLimit + 1)), seed)))
+        }
+        for (type in listOf("MSG", ReplyPayload.TYPE, "ROOM_MSG")) {
+            assertTrue(type, ChatProtocol.verify(ChatProtocol.sign(unsignedFrame(type = type, text = "x".repeat(16_000)), seed)))
+            assertFalse(type, ChatProtocol.verify(ChatProtocol.sign(unsignedFrame(type = type, text = "x".repeat(16_001)), seed)))
         }
         for (type in listOf("PROFILE", "FILE", "HISTORY_REQ", "HISTORY")) {
             assertTrue(type, ChatProtocol.verify(ChatProtocol.sign(unsignedFrame(type = type, text = "x".repeat(longLimit)), seed)))

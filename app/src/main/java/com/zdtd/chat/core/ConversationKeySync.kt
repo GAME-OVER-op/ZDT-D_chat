@@ -21,6 +21,15 @@ internal class ConversationKeySync(private val key: ByteArray) {
     fun status(now: Long): ConversationSecurity =
         if (now - answeredAt >= PROOF_TTL_MS) ConversationSecurity.WAITING else result
 
+    // A socket/route change says nothing about the peer's key; keep the proof but probe now.
+    fun routeChanged() { lastPoll = null }
+
+    /** An already-started transfer may finish after a missed poll, but not after a negative proof. */
+    fun allowsContinuation(): Boolean = result == ConversationSecurity.VERIFIED
+
+    fun needsAlternateRoute(now: Long): Boolean = status(now) == ConversationSecurity.WAITING ||
+        (result == ConversationSecurity.VERIFIED && now - answeredAt >= PROOF_TTL_MS / 2)
+
     fun poll(now: Long, eager: Boolean = false): String? {
         val spacing = if (eager && (result == ConversationSecurity.PEER_NO_KEY || result == ConversationSecurity.MISMATCH)) 1_000L else RETRY_MS
         if (lastPoll?.let { now - it < spacing } == true) return null

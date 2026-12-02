@@ -60,6 +60,8 @@ private const val PROFILE_ROUTE = "profile"
 private const val SETTINGS_ROUTE = "settings"
 private const val ACCOUNT_TRANSFER_ROUTE = "account-transfer"
 
+private enum class AttachmentPicker(val mime: String) { IMAGE("image/*"), VIDEO("video/*"), FILE("*/*") }
+
 /** Список чатов — корневой экран; диалоги, профиль и настройки открываются поверх него. */
 @OptIn(androidx.compose.material3.ExperimentalMaterial3Api::class)
 @Composable
@@ -98,6 +100,8 @@ fun MessengerApp(
     vm: ChatViewModel? = null,
     requestedConversationId: String? = null,
     onConversationRequestHandled: () -> Unit = {},
+    onSendReply: ((conversationId: String, text: String, replyToId: String) -> Boolean)? = null,
+    onSendRecordedVoice: ((conversationId: String, uri: Uri) -> Boolean)? = null,
 ) {
     var showContact by rememberSaveable { mutableStateOf(false) }
     var showPeers by rememberSaveable { mutableStateOf(false) }
@@ -108,6 +112,8 @@ fun MessengerApp(
     var contactCode by remember { mutableStateOf("") }
     var profilePhotoError by remember { mutableStateOf(false) }
     var dialogId by rememberSaveable { mutableStateOf(conversationId.takeUnless { it == "general" }) }
+    var pendingAttachmentRoute by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingAttachmentKind by rememberSaveable { mutableStateOf<AttachmentPicker?>(null) }
     var viewerAttachment by remember { mutableStateOf<ChatAttachment?>(null) }
     val screenState = rememberSaveableStateHolder()
     val context = LocalContext.current
@@ -117,19 +123,43 @@ fun MessengerApp(
     val currentProfile by rememberUpdatedState(state.me)
     val saveProfile by rememberUpdatedState(onSaveProfile)
     val direction = if (LocalLayoutDirection.current == LayoutDirection.Rtl) -1 else 1
+    val panelOpening = panelMotion(opening = true)
+    val panelClosing = panelMotion(opening = false)
     val clearInputFocus: () -> Unit = {
         focus.clearFocus(force = true)
         keyboard?.hide()
     }
 
-    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) onSendImage(uri)
+    val activeConversationId = state.activeConversationId
+    val communityJoined = state.communityJoined
+    fun isActiveAttachmentRoute(route: String): Boolean = route == dialogId && route == activeConversationId &&
+        (route != "general" || communityJoined)
+
+    fun sendAttachment(route: String, kind: AttachmentPicker, uri: Uri): Boolean {
+        // Системный выбор файла может вернуться после перехода по уведомлению в другой чат.
+        if (!isActiveAttachmentRoute(route)) return false
+        when (kind) {
+            AttachmentPicker.IMAGE -> onSendImage(uri)
+            AttachmentPicker.VIDEO -> onSendVideo(uri)
+            AttachmentPicker.FILE -> onSendFile(uri)
+        }
+        return true
     }
-    val videoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) onSendVideo(uri)
+    val attachmentPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val route = pendingAttachmentRoute
+        val kind = pendingAttachmentKind
+        pendingAttachmentRoute = null
+        pendingAttachmentKind = null
+        if (uri != null && route != null && kind != null) sendAttachment(route, kind, uri)
     }
-    val filePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) onSendFile(uri)
+    fun pickAttachment(route: String, kind: AttachmentPicker) {
+        if (!isActiveAttachmentRoute(route) || pendingAttachmentRoute != null) return
+        pendingAttachmentRoute = route
+        pendingAttachmentKind = kind
+        if (runCatching { attachmentPicker.launch(arrayOf(kind.mime)) }.isFailure) {
+            pendingAttachmentRoute = null
+            pendingAttachmentKind = null
+        }
     }
     val avatarPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) scope.launch {
@@ -140,7 +170,7 @@ fun MessengerApp(
     }
 
     fun navigateToChat(id: String, selectConversation: Boolean = true) {
-        if (id != "general" || state.communityJoined) {
+        if (id != "general" || communityJoined) {
             clearInputFocus()
             showPeers = false
             if (selectConversation) onOpenConversation(id)
@@ -196,20 +226,41 @@ fun MessengerApp(
         }
         onConversationRequestHandled()
     }
-    BackHandler(enabled = visibleDialogId != null, onBack = navigateBack)
+    // Пока открыта шторка или диалог, системная «Назад» должна закрывать его, а не экран под ним.
+    val overlayOpen = showContact || showPeers || roomSetup || roomSettings != null || roomQr != null ||
+        viewerAttachment != null || profilePhotoError || state.qrRepairPeer != null || state.attachmentNotice.isNotBlank()
+    BackHandler(enabled = visibleDialogId != null && !overlayOpen, onBack = navigateBack)
 
     val background = MaterialTheme.colorScheme.background
+    val dialogFadeInOpen = rememberMotionDuration(180)
+    val dialogFadeInClose = rememberMotionDuration(155)
+    val dialogFadeOutOpen = rememberMotionDuration(160)
+    val dialogFadeOutClose = rememberMotionDuration(175)
+    val dialogSlide = rememberMotionDuration(260)
     AnimatedContent(
         targetState = visibleDialogId,
         modifier = modifier.fillMaxSize().background(background).clipToBounds(),
-        transitionSpec = { dialogMotion(opening = targetState.routeDepth() >= initialState.routeDepth(), direction = direction) },
+        transitionSpec = {
+            val opening = targetState.routeDepth() >= initialState.routeDepth()
+            // Второстепенные экраны приходят как панель; чат/рут сохраняют короткий горизонтальный сдвиг ZDT-D.
+            if (targetState.isSecondaryRoute() || initialState.isSecondaryRoute()) {
+                if (opening) panelOpening else panelClosing
+            } else dialogMotion(
+                opening = opening, direction = direction,
+                fadeInMs = if (opening) dialogFadeInOpen else dialogFadeInClose,
+                fadeOutMs = if (opening) dialogFadeOutOpen else dialogFadeOutClose,
+                slideMs = dialogSlide,
+            )
+        },
         label = "dialog-transition",
     ) { routeId ->
         val foreground = routeId == visibleDialogId
         if (routeId == PROFILE_ROUTE) {
             Box(Modifier.fillMaxSize().navigationInteraction(foreground).background(background).navigationBarsPadding().imePadding()) {
-                ProfilePage(onBack = navigateBack) {
-                    ProfileScreen(state = state, onSave = onSaveProfile, onPickAvatar = { avatarPicker.launch("image/*") })
+                screenState.SaveableStateProvider(PROFILE_ROUTE) {
+                    ProfilePage(onBack = navigateBack) {
+                        ProfileScreen(state = state, onSave = onSaveProfile, onPickAvatar = { avatarPicker.launch("image/*") })
+                    }
                 }
             }
         } else if (routeId == SETTINGS_ROUTE && vm != null) {
@@ -245,20 +296,30 @@ fun MessengerApp(
                     onStartCall = onStartCall?.let { start -> { start(routeId) } },
                     onChangeMessage = onChangeMessage,
                     onRemoveMessageHere = onRemoveMessageHere,
+                    onSendReply = onSendReply?.let { send -> { text, replyToId -> send(routeId, text, replyToId) } },
                     onWritePrivate = openChat,
                     onPeersClick = { if (dialogId == "general") showPeers = true },
                     onReact = onReact,
-                    onPickImage = { imagePicker.launch("image/*") },
-                    onPickVideo = { videoPicker.launch("video/*") },
-                    onPickFile = { filePicker.launch("*/*") },
+                    onPickImage = { pickAttachment(routeId, AttachmentPicker.IMAGE) },
+                    onPickVideo = { pickAttachment(routeId, AttachmentPicker.VIDEO) },
+                    onPickFile = { pickAttachment(routeId, AttachmentPicker.FILE) },
+                    onSendMedia = { uri, video -> sendAttachment(routeId, if (video) AttachmentPicker.VIDEO else AttachmentPicker.IMAGE, uri) },
+                    onSendVoice = { uri ->
+                        if (!isActiveAttachmentRoute(routeId)) false
+                        else onSendRecordedVoice?.invoke(routeId, uri) ?: sendAttachment(routeId, AttachmentPicker.FILE, uri)
+                    },
                     onProfileClick = showProfile,
                     onAttachmentClick = { attachment ->
-                        if (MediaGuard.declaredKind(attachment.mime, attachment.name) != AttachmentKind.FILE || attachment.kind != AttachmentKind.FILE) {
+                        val kind = attachment.previewKind()
+                        if (kind == AttachmentKind.IMAGE || kind == AttachmentKind.VIDEO) {
                             viewerAttachment = attachment
-                        } else if (attachment.warning.isBlank()) onOpenAttachment(attachment)
+                        } else if (attachment.warning.isBlank()) {
+                            onOpenAttachment(if (attachment.previewDisabled) attachment.copy(mime = "application/octet-stream") else attachment)
+                        }
                     },
                     onSaveKey = onSaveConversationKey,
                     onCopyKey = onCopyConversationKey,
+                    onMarkRead = vm?.let { model -> { model.markActiveConversationRead() } },
                 )
             }
         } else if (routeId == null) {
@@ -337,19 +398,22 @@ fun MessengerApp(
     )
 
     viewerAttachment?.let { original ->
-        val attachment = state.messages.firstNotNullOfOrNull { it.attachment?.takeIf { part -> part.id == original.id } } ?: original
-        AttachmentViewer(
+        val attachment = remember(state.messages, original) {
+            state.messages.firstNotNullOfOrNull { it.attachment?.takeIf { part -> part.id == original.id } } ?: original
+        }
+        if (!attachment.previewDisabled) AttachmentViewer(
             attachment = attachment,
             onDismiss = { viewerAttachment = null },
-            onOpenExternal = {
-                onOpenAttachment(attachment)
-            },
-        )
+            onOpenExternal = { onOpenAttachment(attachment) },
+        ) else SideEffect { viewerAttachment = null }
     }
 }
 
 private fun String?.isConversationRoute(): Boolean =
     !isNullOrBlank() && this != PROFILE_ROUTE && this != SETTINGS_ROUTE && this != ACCOUNT_TRANSFER_ROUTE
+
+private fun String?.isSecondaryRoute(): Boolean =
+    this == PROFILE_ROUTE || this == SETTINGS_ROUTE || this == ACCOUNT_TRANSFER_ROUTE
 
 private fun String?.routeDepth(): Int = when (this) {
     null -> 0

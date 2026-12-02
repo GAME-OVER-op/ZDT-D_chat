@@ -1,5 +1,7 @@
 package com.zdtd.chat.core
 
+import java.io.DataInputStream
+import java.io.File
 import java.util.zip.CRC32
 
 /** Structural allowlist before handing untrusted bytes to Android media APIs. Not a malware scanner. */
@@ -20,6 +22,21 @@ internal object MediaGuard {
     fun safeDisplayName(raw: String): String = raw.substringAfterLast('/').substringAfterLast('\\')
         .filter { !it.isISOControl() && Character.getType(it) != Character.FORMAT.toInt() }
         .take(120).trim().takeUnless { it.isEmpty() || it == "." || it == ".." } ?: "Вложение"
+
+    fun isM4a(name: String, mime: String): Boolean = name.endsWith(".m4a", ignoreCase = true) &&
+        mime.substringBefore(';').trim().lowercase() in setOf("audio/mp4", "audio/x-m4a", "application/octet-stream", "")
+
+    /** Only inspect bounded, local media. M4A remains a FILE and is never given to the chat's video player. */
+    fun inspectFile(file: File, m4a: Boolean = false): Type? {
+        val size = file.length().takeIf { it in 12L..MAX_BYTES.toLong() }?.toInt() ?: return null
+        val data = ByteArray(size)
+        DataInputStream(file.inputStream()).use {
+            it.readFully(data)
+            if (it.read() != -1) return null
+        }
+        return if (!m4a) inspect(data)
+        else if (data.tag(4) == "ftyp" && mp4(data, audioOnly = true)) Type("audio/mp4", AttachmentKind.FILE) else null
+    }
 
     fun matchesDeclared(type: Type?, kind: AttachmentKind, mime: String, name: String): Boolean {
         if (type == null || type.kind != kind) return false
@@ -145,14 +162,16 @@ internal object MediaGuard {
         return null
     }
 
-    private fun mp4(data: ByteArray): Boolean {
+    private fun mp4(data: ByteArray, audioOnly: Boolean = false): Boolean {
         var movie = false
         var media = false
-        var movieTrack = false
+        var movieTracks = 0
         var boxes = 0
         fun walk(start: Int, end: Int, parent: String, depth: Int): Boolean {
             if (depth > 6) return false
             var pos = start
+            var mediaBoxes = 0
+            var audioHandlers = 0
             while (pos < end) {
                 if (end - pos < 8 || ++boxes > 4_096) return false
                 val len = data.u32(pos)
@@ -169,8 +188,14 @@ internal object MediaGuard {
                     }
                     parent.isEmpty() && tag == "mdat" -> if (body < next) media = true
                     parent.isEmpty() && tag !in setOf("free", "skip", "wide") -> return false
+                    audioOnly && tag == "hdlr" && parent == "mdia" -> {
+                        if (next - body < 24 || data.tag(body + 8) != "soun" || ++audioHandlers != 1) return false
+                    }
                     tag in setOf("trak", "mdia", "minf", "dinf") -> {
-                        if (tag == "trak" && parent == "moov") movieTrack = true
+                        if (tag == "trak") {
+                            if (parent == "moov") movieTracks++ else if (audioOnly) return false
+                        }
+                        if (audioOnly && tag == "mdia" && (parent != "trak" || ++mediaBoxes != 1)) return false
                         if (!walk(body, next, tag, depth + 1)) return false
                     }
                     tag == "dref" -> {
@@ -180,9 +205,13 @@ internal object MediaGuard {
                 }
                 pos = next
             }
-            return pos == end
+            return pos == end && (!audioOnly || when (parent) {
+                "trak" -> mediaBoxes == 1
+                "mdia" -> audioHandlers == 1
+                else -> true
+            })
         }
-        return walk(0, data.size, "", 0) && movie && media && movieTrack
+        return walk(0, data.size, "", 0) && movie && media && if (audioOnly) movieTracks == 1 else movieTracks > 0
     }
 
     private fun ByteArray.u8(i: Int): Int = this[i].toInt() and 0xff

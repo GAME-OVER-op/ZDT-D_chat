@@ -1,9 +1,10 @@
 package com.zdtd.chat.ui
 
+import android.content.Context
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
-import android.util.LruCache
+import android.os.Looper
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
@@ -19,6 +20,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -33,23 +35,22 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.zdtd.chat.core.AttachmentKind
-import com.zdtd.chat.core.MediaGuard
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 
-internal fun inspectLocalMedia(path: String): MediaGuard.Type? = runCatching {
-    val file = File(path)
-    if (!file.isFile || file.length() !in 12..MediaGuard.MAX_BYTES.toLong()) return null
-    MediaGuard.inspect(file.readBytes())
-}.getOrNull()
+private val videoBuildDispatcher = Dispatchers.IO.limitedParallelism(1)
 
-private fun approvedVideo(path: String): Boolean = runCatching {
-    if (inspectLocalMedia(path)?.kind != AttachmentKind.VIDEO) return false
+private fun hasChatVideoTracks(file: File): Boolean {
     val extractor = MediaExtractor()
     try {
-        File(path).inputStream().use { input ->
+        return file.inputStream().use { input ->
             extractor.setDataSource(input.fd)
             if (extractor.trackCount !in 1..2) return false
             val tracks = (0 until extractor.trackCount).map { extractor.getTrackFormat(it) }
@@ -59,51 +60,119 @@ private fun approvedVideo(path: String): Boolean = runCatching {
             width in 1..4096 && height in 1..4096 && tracks.all { it === video || it.getString(MediaFormat.KEY_MIME) == "audio/mp4a-latm" }
         }
     } finally { extractor.release() }
-}.getOrDefault(false)
-
-private data class MediaFileStamp(val path: String, val length: Long, val modified: Long)
-private val checkedVideos = LruCache<MediaFileStamp, Boolean>(32)
-
-private fun cachedVideoApproval(path: String): Boolean {
-    val file = File(path)
-    val stamp = MediaFileStamp(path, file.length(), file.lastModified())
-    return checkedVideos.get(stamp) ?: approvedVideo(path).also { checkedVideos.put(stamp, it) }
 }
 
-/** Retained by the dialog, not by a lazy-list item. Scrolling detaches the view but doesn't release the codec. */
-internal class InlineVideoSession {
-    private var player: ExoPlayer? = null
-    fun obtain(context: android.content.Context): ExoPlayer =
-        player ?: ExoPlayer.Builder(context.applicationContext).build().also { player = it }
+/** PlayerView требует плеер с главным лупером; перед освобождением нативного плеера отсоединяем представление. */
+@androidx.annotation.OptIn(UnstableApi::class)
+internal class ChatVideoHandle(val player: ExoPlayer) {
+    private var view: PlayerView? = null
+    var released = false
+        private set
 
-    fun detach(observed: ExoPlayer, path: String) {
-        if (player === observed && observed.currentMediaItem?.mediaId == path) observed.pause()
+    fun attach(target: PlayerView) {
+        if (released || view === target) return
+        view?.let(::detach)
+        view = target
+        target.player = player
+    }
+
+    fun detach(target: PlayerView) {
+        if (view !== target) return
+        view = null
+        target.player = null
     }
 
     fun release() {
-        val old = player
-        player = null
+        if (released) return
+        released = true
+        try { view?.let(::detach) } finally { player.release() }
+    }
+}
+
+@androidx.annotation.OptIn(UnstableApi::class)
+private suspend fun createChatVideoHandle(context: Context): ChatVideoHandle {
+    var created: ChatVideoHandle? = null
+    try {
+        withContext(videoBuildDispatcher) {
+            created = ChatVideoHandle(ExoPlayer.Builder(context).setLooper(Looper.getMainLooper()).build())
+        }
+        return checkNotNull(created).also { created = null }
+    } finally {
+        // При отмене навигацией withContext может потерять уже созданный результат.
+        // Освобождаем на том же лупере, на котором создан плеер, и не даём отмене прервать очистку.
+        withContext(NonCancellable + Dispatchers.Main.immediate) { created?.release() }
+    }
+}
+
+/** Сессия хранится диалогом, а не элементом списка: прокрутка отсоединяет представление, но не освобождает кодек. */
+internal class InlineVideoSession {
+    private val buildLock = Mutex()
+    private var handle: ChatVideoHandle? = null
+    private var disposed = false
+
+    suspend fun obtain(context: Context): ChatVideoHandle? = buildLock.withLock {
+        if (disposed) return@withLock null
+        handle ?: createChatVideoHandle(context).let {
+            if (disposed) {
+                it.release()
+                null
+            } else it.also { handle = it }
+        }
+    }
+
+    fun release() {
+        disposed = true
+        val old = handle
+        handle = null
         old?.release()
     }
 }
 
-/** One local player per visible active card, created only after the file passes checks. */
+private sealed interface VideoLoad {
+    data object Loading : VideoLoad
+    data object Rejected : VideoLoad
+    data object Failed : VideoLoad
+    data class Ready(val handle: ChatVideoHandle) : VideoLoad
+}
+
+/** По одному локальному плееру на видимую активную карточку; создаётся только после проверки файла. */
 @Composable
 internal fun VideoPlayback(path: String, modifier: Modifier = Modifier, session: InlineVideoSession? = null) {
-    key(path) {
-        val approved by produceState<Boolean?>(null) { value = withContext(Dispatchers.IO) { cachedVideoApproval(path) } }
-        when (approved) {
-            true -> LocalVideoPlayer(path, modifier, session)
-            null -> Box(modifier.background(Color.Black), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
-            false -> Box(modifier, contentAlignment = Alignment.Center) { MediaWarning("Видео не прошло проверку формата или дорожек.") }
+    val context = LocalContext.current.applicationContext
+    key(path, session, context) {
+        val load by produceState<VideoLoad>(VideoLoad.Loading) {
+            if (!checkChatTracks(path, AttachmentKind.VIDEO, ::hasChatVideoTracks)) {
+                value = VideoLoad.Rejected
+                return@produceState
+            }
+            var owned: ChatVideoHandle? = null
+            try {
+                val handle = if (session != null) session.obtain(context) else {
+                    createChatVideoHandle(context).also { owned = it }
+                }
+                if (handle == null) return@produceState
+                value = VideoLoad.Ready(handle)
+                awaitCancellation()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                value = VideoLoad.Failed
+            } finally {
+                owned?.release()
+            }
+        }
+        when (val result = load) {
+            is VideoLoad.Ready -> LocalVideoPlayer(path, modifier, result.handle, session != null)
+            VideoLoad.Loading -> Box(modifier.background(Color.Black), contentAlignment = Alignment.Center) { CircularProgressIndicator() }
+            VideoLoad.Rejected -> Box(modifier, contentAlignment = Alignment.Center) { MediaWarning("Видео не прошло проверку формата или дорожек.") }
+            VideoLoad.Failed -> Box(modifier, contentAlignment = Alignment.Center) { MediaWarning("Не удалось воспроизвести видео на этом устройстве.") }
         }
     }
 }
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @Composable
-private fun LocalVideoPlayer(path: String, modifier: Modifier, session: InlineVideoSession?) {
-    val context = androidx.compose.ui.platform.LocalContext.current
+private fun LocalVideoPlayer(path: String, modifier: Modifier, handle: ChatVideoHandle, retained: Boolean) {
     val lifecycle = LocalLifecycleOwner.current.lifecycle
     var playing by remember { mutableStateOf(false) }
     var playRequested by remember { mutableStateOf(false) }
@@ -112,7 +181,8 @@ private fun LocalVideoPlayer(path: String, modifier: Modifier, session: InlineVi
     var position by remember { mutableLongStateOf(0L) }
     var duration by remember { mutableLongStateOf(0L) }
     var scrub by remember { mutableStateOf<Float?>(null) }
-    val player = remember(path, context, session) { session?.obtain(context) ?: ExoPlayer.Builder(context).build() }
+    var retry by remember { mutableIntStateOf(0) }
+    val player = handle.player
 
     fun updateFrom(p: Player) {
         playing = p.isPlaying
@@ -122,17 +192,19 @@ private fun LocalVideoPlayer(path: String, modifier: Modifier, session: InlineVi
         duration = p.duration.coerceAtLeast(0)
     }
 
-    DisposableEffect(player, lifecycle, path) {
+    DisposableEffect(player, lifecycle, path, retry) {
         val listener = object : Player.Listener {
             override fun onEvents(p: Player, events: Player.Events) {
                 if (p.currentMediaItem?.mediaId == path) updateFrom(p)
             }
             override fun onPlayerError(error: PlaybackException) { failed = true }
         }
-        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP) player.pause() }
+        val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_STOP && !handle.released) player.pause() }
         player.addListener(listener)
         lifecycle.addObserver(observer)
         if (player.currentMediaItem?.mediaId != path || player.playerError != null) {
+            // ExoPlayer держит неудачный элемент: очищаем его, чтобы повторный prepare() действительно сработал.
+            if (player.playerError != null) player.clearMediaItems()
             player.setMediaItem(MediaItem.Builder().setUri(Uri.fromFile(File(path))).setMediaId(path).build())
             player.playWhenReady = lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
             player.prepare()
@@ -140,9 +212,10 @@ private fun LocalVideoPlayer(path: String, modifier: Modifier, session: InlineVi
         updateFrom(player)
         onDispose {
             lifecycle.removeObserver(observer)
-            player.removeListener(listener)
-            if (session == null) player.release()
-            else session.detach(player, path)
+            if (!handle.released) {
+                player.removeListener(listener)
+                if (retained && player.currentMediaItem?.mediaId == path) player.pause()
+            }
         }
     }
     LaunchedEffect(player, playing) {
@@ -154,9 +227,13 @@ private fun LocalVideoPlayer(path: String, modifier: Modifier, session: InlineVi
 
     Column(modifier.background(MaterialTheme.colorScheme.surfaceContainer), horizontalAlignment = Alignment.CenterHorizontally) {
         Box(Modifier.fillMaxWidth().weight(1f).background(Color.Black), contentAlignment = Alignment.Center) {
-            if (failed) MediaWarning("Не удалось воспроизвести видео на этом устройстве.") else {
-                AndroidView(factory = { PlayerView(it).apply { useController = false; this.player = player } },
-                    modifier = Modifier.fillMaxSize(), onRelease = { it.player = null })
+            if (failed) Column(horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                MediaWarning("Не удалось воспроизвести видео на этом устройстве.")
+                TextButton(onClick = { failed = false; retry++ }) { Text("Повторить") }
+            } else {
+                AndroidView(factory = { PlayerView(it).apply { useController = false } },
+                    modifier = Modifier.fillMaxSize(), update = handle::attach, onRelease = handle::detach)
                 if (buffering) CircularProgressIndicator(Modifier.size(22.dp))
             }
         }

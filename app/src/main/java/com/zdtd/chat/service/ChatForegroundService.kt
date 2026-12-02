@@ -1,23 +1,20 @@
 package com.zdtd.chat.service
 
-import android.app.Notification
-import android.app.NotificationChannel
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.IBinder
-import androidx.core.app.NotificationCompat
-import com.zdtd.chat.MainActivity
-import com.zdtd.chat.R
 import com.zdtd.chat.ZdtChatApp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.dropWhile
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 
@@ -29,17 +26,22 @@ class ChatForegroundService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        createChannel()
         try {
+            PeerStatusNotification.ensureChannel(this)
             val state = (application as ZdtChatApp).networkState
             val manager = getSystemService(NotificationManager::class.java)
             val initial = state?.value
-            startForeground(NOTIFICATION_ID, buildNotification(initial?.onlineCount ?: 0, initial?.pollingPeers == true))
-            active = true
+            startForeground(PeerStatusNotification.SERVICE_ID,
+                PeerStatusNotification.build(this, initial?.onlineCount ?: 0, initial?.pollingPeers == true, background = true))
+            running.value = true
+            PeerStatusNotification.hideVisible(this)
             if (state != null && manager != null) scope.launch {
-                state.map { it.onlineCount to it.pollingPeers }.distinctUntilChanged().collect { (count, polling) ->
-                    runCatching { manager.notify(NOTIFICATION_ID, buildNotification(count, polling)) }
-                }
+                val starting = (initial?.onlineCount ?: 0) to (initial?.pollingPeers == true)
+                state.map { it.onlineCount to it.pollingPeers }.distinctUntilChanged().dropWhile { it == starting }
+                    .collect { (count, polling) ->
+                        runCatching { manager.notify(PeerStatusNotification.SERVICE_ID,
+                            PeerStatusNotification.build(this@ChatForegroundService, count, polling, background = true)) }
+                    }
             }
         } catch (_: Throwable) {
             stopSelf()
@@ -67,45 +69,18 @@ class ChatForegroundService : Service() {
     override fun onDestroy() {
         scope.cancel()
         if (active) {
-            active = false
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            running.value = false
             ZdtChatApp.pauseBackgroundRuntime(applicationContext)
         }
         super.onDestroy()
     }
 
-    private fun createChannel() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        val manager = getSystemService(NotificationManager::class.java) ?: return
-        if (manager.getNotificationChannel(CHANNEL_ID) != null) return
-        manager.createNotificationChannel(
-            NotificationChannel(CHANNEL_ID, "Фоновая работа", NotificationManager.IMPORTANCE_LOW)
-        )
-    }
-
-    private fun buildNotification(peerCount: Int, polling: Boolean): Notification {
-        val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        val openIntent = PendingIntent.getActivity(this, 0, Intent(this, MainActivity::class.java), flags)
-        val stopIntent = PendingIntent.getService(
-            this, 1, Intent(this, ChatForegroundService::class.java).setAction(ACTION_STOP), flags
-        )
-        return NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle("ZDT Чат")
-            .setContentText(if (peerCount == 0 && polling) "Подключённые пиры: 0 · Поиск" else "Подключённые пиры: $peerCount")
-            .setContentIntent(openIntent)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Выключить фон", stopIntent)
-            .setOngoing(true)
-            .setOnlyAlertOnce(true)
-            .setSilent(true)
-            .build()
-    }
-
     companion object {
         const val ACTION_STOP = "com.zdtd.chat.action.STOP"
-        private const val CHANNEL_ID = "zdtd_chat_foreground"
-        private const val NOTIFICATION_ID = 7701
-        @Volatile var active: Boolean = false
-            private set
+        private val running = MutableStateFlow(false)
+        internal val status = running.asStateFlow()
+        val active: Boolean get() = running.value
 
         fun start(context: Context) {
             val intent = Intent(context, ChatForegroundService::class.java)

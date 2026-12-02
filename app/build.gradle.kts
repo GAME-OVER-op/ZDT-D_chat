@@ -33,8 +33,8 @@ android {
         applicationId = "com.zdtd.chat"
         minSdk = 26
         targetSdk = 36
-        versionCode = 15
-        versionName = "1.9.0"
+        versionCode = 24
+        versionName = "1.10.8"
         buildConfigField("String", "COMMUNITY_ROOM_ID", "\"${communityRoom.orEmpty()}\"")
         buildConfigField("String", "COMMUNITY_TOPIC_BASE64", "\"$topicBase64\"")
         ndk { abiFilters += listOf("arm64-v8a") }

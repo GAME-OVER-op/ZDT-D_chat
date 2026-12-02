@@ -4,6 +4,7 @@ import com.zdtd.chat.core.AutoConfig
 import com.zdtd.chat.core.ChatFrame
 import com.zdtd.chat.core.ChatProtocol
 import com.zdtd.chat.core.ConversationKeySync
+import com.zdtd.chat.core.isTextFrame
 import java.io.File
 
 /** Store only validated, already encrypted one-hop text frames; never copy attachments here. */
@@ -51,7 +52,7 @@ internal class RelayCache(private val dir: File) {
 
     @Synchronized
     fun enqueueValidated(frame: ChatFrame, limitBytes: Long, now: Long) {
-        if (frame.type != "MSG" || !validKey(frame.fromKeyHex) || !validKey(frame.toKeyHex) ||
+        if (!isTextFrame(frame.type) || !validKey(frame.fromKeyHex) || !validKey(frame.toKeyHex) ||
             !ConversationKeySync.validNonce(frame.id) || frame.timestampMs <= now - TTL) return
         maintain(limitBytes, now)
         val index = key(frame.fromKeyHex, frame.toKeyHex, frame.id)
@@ -75,7 +76,7 @@ internal class RelayCache(private val dir: File) {
         for ((index, entry) in entries.entries.toList()) {
             if (entry.to !in online || entry.retried?.let { elapsed - it < RETRY_MS } == true) continue
             val frame = runCatching { entry.file.readText() }.getOrNull()?.let { ChatProtocol.decode(it, AutoConfig.ROOM_ID) }
-            if (frame == null || frame.type != "MSG" || frame.id != entry.token || frame.fromKeyHex != entry.from ||
+            if (frame == null || !isTextFrame(frame.type) || frame.id != entry.token || frame.fromKeyHex != entry.from ||
                 frame.toKeyHex != entry.to || frame.timestampMs != entry.at || !ChatProtocol.verify(frame)) {
                 remove(index)
                 continue

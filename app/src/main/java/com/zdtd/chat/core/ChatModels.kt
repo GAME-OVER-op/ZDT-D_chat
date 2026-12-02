@@ -23,7 +23,13 @@ data class ChatAttachment(
     val localPath: String = "",
     val kind: AttachmentKind = AttachmentKind.FILE,
     val warning: String = "",
-)
+    /** Empty for legacy attachments; V2 delivery receipts must name this digest. */
+    val sha256: String = "",
+) {
+    /** Large images/videos are offered as files, never handed to an inline decoder. */
+    val previewDisabled: Boolean
+        get() = sizeBytes > MediaGuard.MAX_BYTES && MediaGuard.declaredKind(mime, name) != AttachmentKind.FILE
+}
 
 /** Реакция на сообщение: один emoji от одного автора. */
 data class ChatReaction(val emoji: String, val authorKeyHex: String)

@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -28,12 +29,17 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -47,67 +53,73 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
-import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-private val imageDecode = Dispatchers.IO.limitedParallelism(2)
-private val imageCache = object : LruCache<String, ImageBitmap>(12 * 1024 * 1024) {
-    override fun sizeOf(key: String, value: ImageBitmap): Int = value.width * value.height * 4 + key.length * 2
+private data class BitmapKey(val source: String, val avatar: Boolean)
+private data class CachedBitmap(val bitmap: ImageBitmap?)
+
+private val imageDecodeLocks = Array(16) { Mutex() }
+private val imageCache = object : LruCache<BitmapKey, CachedBitmap>(12 * 1024 * 1024) {
+    override fun sizeOf(key: BitmapKey, value: CachedBitmap): Int =
+        ((value.bitmap?.asAndroidBitmap()?.allocationByteCount ?: 0) + key.source.length * 2).coerceAtLeast(64 * 1024)
 }
 
 @Composable
-fun rememberAvatarBitmap(base64: String): ImageBitmap? = cachedBitmap(base64, "avatar") {
+fun rememberAvatarBitmap(base64: String): ImageBitmap? = cachedBitmap(base64, avatar = true) {
     runCatching {
         val bytes = Base64.decode(base64.substringAfter("base64,", base64).trim(), Base64.DEFAULT)
-        if (MediaGuard.inspect(bytes)?.kind != AttachmentKind.IMAGE) return@runCatching null
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
-        val sample = previewSampleSize(bounds, 256) ?: return@runCatching null
+        val type = MediaGuard.inspect(bytes)?.takeIf { it.kind == AttachmentKind.IMAGE } ?: return@runCatching null
         BitmapFactory.decodeByteArray(
             bytes, 0, bytes.size,
-            BitmapFactory.Options().apply { inSampleSize = sample },
+            BitmapFactory.Options().apply { inSampleSize = previewSampleSize(type, 256) },
         )?.asImageBitmap()
     }.getOrNull()
 }
 
 /** Декодирование сохранённого вложения с уменьшением больших изображений. */
 @Composable
-fun rememberAttachmentBitmap(localPath: String): ImageBitmap? = cachedBitmap(localPath, "attachment") {
+fun rememberAttachmentBitmap(localPath: String): ImageBitmap? = cachedBitmap(localPath, avatar = false) {
     runCatching {
-        if (inspectLocalMedia(localPath)?.kind != AttachmentKind.IMAGE) return@runCatching null
-        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(localPath, bounds)
-        val sample = previewSampleSize(bounds, 1024) ?: return@runCatching null
+        val type = inspectLocalMedia(localPath)?.takeIf { it.kind == AttachmentKind.IMAGE } ?: return@runCatching null
         BitmapFactory.decodeFile(
             localPath,
-            BitmapFactory.Options().apply { inSampleSize = sample },
+            BitmapFactory.Options().apply { inSampleSize = previewSampleSize(type, 1024) },
         )?.asImageBitmap()
     }.getOrNull()
 }
 
-private fun previewSampleSize(bounds: BitmapFactory.Options, maxSide: Int): Int? {
-    if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
-    val side = maxOf(bounds.outWidth, bounds.outHeight)
+private fun previewSampleSize(type: MediaGuard.Type, maxSide: Int): Int {
+    val side = maxOf(type.width, type.height)
     var sample = 1
-    while (side / sample > maxSide) sample *= 2
+    while (side > maxSide * sample) sample *= 2
     return sample
 }
 
 /** Поменявшийся ключ не показывает старый bitmap ни на один кадр. */
 @Composable
-private fun cachedBitmap(source: String, type: String, decode: () -> ImageBitmap?): ImageBitmap? {
+private fun cachedBitmap(source: String, avatar: Boolean, decode: () -> ImageBitmap?): ImageBitmap? {
     if (source.isBlank()) return null
-    val cacheKey = remember(source, type) { "$type:$source" }
+    val cacheKey = remember(source, avatar) { BitmapKey(source, avatar) }
     return key(cacheKey) {
         val initial = remember { imageCache.get(cacheKey) }
-        val bitmap by produceState(initial) {
+        val result by produceState(initial) {
             if (initial == null) {
-                value = withContext(imageDecode) {
-                    imageCache.get(cacheKey) ?: decode()?.also { imageCache.put(cacheKey, it) }
+                value = withContext(chatMediaInspectionDispatcher) {
+                    imageDecodeLocks[cacheKey.hashCode() and (imageDecodeLocks.size - 1)].withLock {
+                        imageCache.get(cacheKey) ?: CachedBitmap(decode()).also {
+                            currentCoroutineContext().ensureActive()
+                            // Файл вложения может ещё прибывать: не закрепляем неудачную загрузку по пути.
+                            if (it.bitmap != null || avatar) imageCache.put(cacheKey, it)
+                        }
+                    }
                 }
             }
         }
-        bitmap
+        result?.bitmap
     }
 }
 
@@ -124,7 +136,7 @@ internal fun avatarInitials(name: String): String {
 }
 
 /**
- * Круглый аватар: bitmap из профиля или градиент с инициалами.
+ * Круглый аватар: bitmap из профиля или тональный круг с инициалами.
  * Аватары показывают статичную точку присутствия, чтобы длинные списки не анимировались непрерывно.
  */
 @Composable
@@ -136,16 +148,25 @@ fun Avatar(
     online: Boolean = false,
     onClick: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
+    /** В списках имя уже есть рядом: ещё одна озвучка «Аватар» только мешает. */
+    decorative: Boolean = false,
 ) {
     val bitmap = rememberAvatarBitmap(base64)
-    val placeholder = remember(accent) { Brush.linearGradient(listOf(accent, accent.copy(alpha = 0.32f))) }
+    val surface = MaterialTheme.colorScheme.surface
+    val onSurface = MaterialTheme.colorScheme.onSurface
+    val placeholder = remember(accent, surface) { accent.copy(alpha = 0.16f).compositeOver(surface) }
+    val initialsColor = remember(accent, placeholder, onSurface) {
+        val a = accent.luminance() + 0.05f
+        val b = placeholder.luminance() + 0.05f
+        if (maxOf(a, b) / minOf(a, b) >= 4.5f) accent else onSurface
+    }
     val root = if (onClick != null) modifier.clickable(onClick = onClick) else modifier
 
     Box(root.size(size), contentAlignment = Alignment.Center) {
         if (bitmap != null) {
             Image(
                 bitmap = bitmap,
-                contentDescription = name.ifEmpty { "Аватар" },
+                contentDescription = if (decorative) null else name.ifEmpty { "Аватар" },
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
                     .matchParentSize()
@@ -161,9 +182,11 @@ fun Avatar(
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
-                    text = avatarInitials(name),
-                    color = ZdtPalette.TextPrimary,
+                    text = remember(name) { avatarInitials(name) },
+                    modifier = if (decorative) Modifier.clearAndSetSemantics {} else Modifier,
+                    color = initialsColor,
                     fontSize = (size.value * 0.32f).sp,
+                    maxLines = 1,
                     fontWeight = FontWeight.Bold,
                 )
             }
@@ -173,7 +196,8 @@ fun Avatar(
                 modifier = Modifier
                     .size((size.value * 0.24f).dp)
                     .align(Alignment.BottomEnd)
-                    .border(1.5.dp, ZdtPalette.Surface, CircleShape),
+                    .border(1.5.dp, ZdtPalette.Surface, CircleShape)
+                    .semantics { contentDescription = "В сети" },
                 color = ZdtPalette.Green,
             )
         }
@@ -212,18 +236,14 @@ fun RoleChip(
     accent: Color,
     modifier: Modifier = Modifier,
 ) {
-    val animated by rememberAnimatedColor(
-        targetValue = accent,
-        animationSpec = spring(stiffness = 340f, dampingRatio = 0.76f),
-    )
     Text(
         text = label.uppercase(),
-        color = animated,
+        color = accent,
         fontSize = 10.sp,
         fontWeight = FontWeight.Bold,
         letterSpacing = 0.6.sp,
         modifier = modifier
-            .background(animated.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
+            .background(accent.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
             .padding(horizontal = 7.dp, vertical = 3.dp),
     )
 }

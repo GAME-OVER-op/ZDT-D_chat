@@ -2,6 +2,7 @@ package com.zdtd.chat
 
 import android.app.Application
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -47,19 +48,31 @@ import com.zdtd.chat.core.RoomMetadataChange
 import com.zdtd.chat.core.RoomMetadataField
 import com.zdtd.chat.core.RoomMetadataPacket
 import com.zdtd.chat.core.PrivateOutbox
+import com.zdtd.chat.core.ReplyPayload
+import com.zdtd.chat.core.isTextFrame
+import com.zdtd.chat.core.replyReference
 import com.zdtd.chat.core.CommunityRoutes
 import com.zdtd.chat.core.OverlayDiscovery
 import com.zdtd.chat.core.TransportStatus
 import com.zdtd.chat.crypto.Ed25519
 import com.zdtd.chat.store.AccountIdentity
+import com.zdtd.chat.store.AttachmentTransferState
 import com.zdtd.chat.store.ChatStore
 import com.zdtd.chat.store.RelayCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -73,10 +86,14 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.sync.Semaphore
 import java.io.ByteArrayOutputStream
 import java.io.File
-import java.io.InputStream
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.security.MessageDigest
 import java.util.Base64
+import java.util.BitSet
 import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.roundToInt
 
 /** Профиль пользователя: всё редактируется в приложении, но не является «настройкой сети». */
@@ -111,13 +128,28 @@ data class ChatUiState(
     val communityJoined: Boolean = true,
 )
 
-class ChatViewModel(application: Application) : AndroidViewModel(application) {
+internal enum class ChatStartup { LOADING, READY, FAILED }
+
+class ChatViewModel internal constructor(
+    application: Application,
+    deferStartup: Boolean = false,
+    private val startupIO: CoroutineDispatcher = Dispatchers.IO,
+) : AndroidViewModel(application) {
 
     private val profileFile = File(application.filesDir, "zdtd_profile.txt")
     private val attachmentsDir = File(application.filesDir, "attachments")
     private val attachmentSends = Semaphore(2)
+    private val attachmentReplies = Semaphore(8)
     private val attachmentReceipts = ConcurrentHashMap<String, Long>()
-    private val incomingPartsDir = File(application.cacheDir, "attachment-parts")
+    private val attachmentDiskLock = Any()
+    private val attachmentDiskReservations = HashMap<String, Long>()
+    private class OutgoingAttachment(val peer: String, val digest: String, val total: Int) {
+        val feedback = Channel<AttachmentWire.Control>(Channel.CONFLATED)
+        @Volatile var received = false
+    }
+    private val outgoingAttachments = ConcurrentHashMap<String, OutgoingAttachment>()
+    private val attachmentResumeLock = Any()
+    @Volatile private var attachmentResumeRunning = false
     private val keysDir = File(application.filesDir, "keys")
     private val keyLock = Any()
     private class StoredKey(val bytes: ByteArray?) {
@@ -132,29 +164,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private data class PendingInvite(val invite: ContactInvitation, var lastSent: Long? = null)
     private val issuedInvites = LinkedHashMap<String, IssuedInvite>()
     private val pendingInvites = LinkedHashMap<String, PendingInvite>()
-    private var repairOffer: Pair<String, String>? = null // (offer id, signed recipient)
+    @Volatile private var repairOffer: Pair<String, String>? = null // (offer id, signed recipient)
     private var refusedOffer: Pair<String, String>? = null
 
-    private val mnemonic: List<String> = AccountIdentity(application).loadOrCreateMnemonic()
-    private val signSeed: ByteArray =
-        YggCryptoEngine.sha256Bytes(("zdtd-sign:v1:" + mnemonic.joinToString(" ")).toByteArray(Charsets.UTF_8))
-    private val signingPublicKeyHex: String = Ed25519.publicKeyFromSeed(signSeed).toLowerHex()
-    private val pairing = application.getSharedPreferences("pairing_$signingPublicKeyHex", Context.MODE_PRIVATE)
-    private val savedRoutes = application.getSharedPreferences("community_routes_$signingPublicKeyHex", Context.MODE_PRIVATE)
+    private lateinit var mnemonic: List<String>
+    private lateinit var signSeed: ByteArray
+    private lateinit var pairing: SharedPreferences
+    private lateinit var savedRoutes: SharedPreferences
 
-    private var profile: ProfileData = loadProfile()
-    val self: ChatPeer = ChatPeer(
-        publicKeyHex = signingPublicKeyHex,
-        cryptoId = AutoConfig.cryptoIdFor(signingPublicKeyHex),
-        role = AutoConfig.roleFor(signingPublicKeyHex),
-        lastSeenAtMs = System.currentTimeMillis(),
-        transport = "LOCAL",
-        isSelf = true,
-        displayName = profile.displayName,
-        statusText = profile.statusText,
-        avatarBase64 = profile.avatarBase64,
-        profileVersion = profile.version
-    )
+    @Volatile private var profile = ProfileData()
+    lateinit var self: ChatPeer
+        private set
 
     fun currentMnemonic(): List<String> = mnemonic.toList()
 
@@ -185,11 +205,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         signedFrame(CallSignal.TYPE, sealed, to)?.let { dispatchSigned(it) }
     }
 
-    private val store = ChatStore(File(application.filesDir, "zdtd_chat_store.txt"))
+    private lateinit var store: ChatStore
+    private val _startup = MutableStateFlow(ChatStartup.LOADING)
+    internal val startup: StateFlow<ChatStartup> = _startup.asStateFlow()
+    private var startupJob: Job? = null
 
     private val _uiState = MutableStateFlow(
         ChatUiState(
-            self = self,
+            self = ChatPeer("", "", ChatRole.PEER, 0L, "LOCAL", isSelf = true),
             messages = emptyList(),
             onlinePeers = emptyList(),
             onlineCount = 0,
@@ -208,6 +231,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private val _activeConversationId = MutableStateFlow("general")
     val activeConversationId: StateFlow<String> = _activeConversationId.asStateFlow()
 
+    private val uiStateLock = Any()
+    // Reuse the active list across status, presence, and timer changes.
+    private var displayedHistory: List<ChatMessage>? = null
+    private var indexedSummaries: List<ChatConversation>? = null
+    private var summariesById = emptyMap<String, ChatConversation>()
+
     private val statusById = ConcurrentHashMap<String, TransportStatus>()
     private val helloReplyAtMs = ConcurrentHashMap<String, Long>()
     private val historyRequestedFrom = ConcurrentHashMap<String, Long>()
@@ -223,29 +252,71 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun relayLimitBytes(mib: Int) = mib * 1024L * 1024L
     private data class Mutation(val id: String, val chat: String, val author: String, val frame: ChatFrame, val text: String?)
     private val earlyMutations = LinkedHashMap<Triple<String, String, String>, Mutation>()
-    @Volatile private var connectedSince = 0L
     @Volatile private var pollStartedAt = -60_000L
     private val roomPrefs = application.getSharedPreferences("protected_rooms", Context.MODE_PRIVATE)
     private val roomLock = Any()
     private val rooms = ConcurrentHashMap<String, ProtectedRoom>()
     private val roomMetadataReplies = ConcurrentHashMap<String, Long>()
+    private val roomHistoryReplies = ConcurrentHashMap<String, Long>()
+    @Volatile private var roomHistoryRequest: Pair<String, String>? = null
     private var roomMetadataSyncJob: Job? = null
     private val profileSentAtMs = ConcurrentHashMap<String, Long>()
     private val historyRespondedAtMs = ConcurrentHashMap<String, Long>()
-    private data class IncomingTransfer(val name: String, val mime: String, val size: Long, val total: Int, val conversation: String,
-        val parts: MutableSet<Int> = HashSet(), var touched: Long = SystemClock.elapsedRealtime())
+    private data class IncomingTransfer(val assembly: AttachmentWire.Assembly, val peer: String,
+        var touched: Long = SystemClock.elapsedRealtime())
     private val transferParts = HashMap<String, IncomingTransfer>()
     private val fileIO = Dispatchers.IO.limitedParallelism(1)
+    private val incomingIO = Dispatchers.IO.limitedParallelism(1)
     @Volatile private var attachmentNotice = ""
     private val historyVotes = ConcurrentHashMap<String, ConcurrentHashMap<String, MutableSet<String>>>()
-    private var lastHistoryRequestAtMs = 0L
-    @Volatile private var transports: List<ChatTransport> = emptyList()
-    @Volatile private var transportsAttached = false
-    @Volatile private var presenceSince = Long.MAX_VALUE
-    private var transportJob: Job? = null
+    private val lastHistoryRequestAtMs = AtomicLong()
+    private data class TransportSession(val transports: List<ChatTransport> = emptyList(),
+        val presenceSince: Long = Long.MAX_VALUE, val connectedSince: Long = 0L)
+    @Volatile private var session = TransportSession()
+    private val transports: List<ChatTransport> get() = session.transports
+    @Volatile private var transportJob: Job? = null
     private var tickerJob: Job? = null
+    // The requested list can change again before the previous native transport has stopped.
+    private var requestedTransports: List<ChatTransport> = emptyList()
+    private var transportTransition: Job? = null
 
     init {
+        if (deferStartup) {
+            startupJob = viewModelScope.launch {
+                try {
+                    pendingShutdown()?.join()
+                    withContext(startupIO) {
+                        val context = currentCoroutineContext()
+                        loadInitialState(application) { context.ensureActive() }
+                    }
+                    finishStartup(application)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    _startup.value = ChatStartup.FAILED
+                } finally {
+                    if (_startup.value != ChatStartup.READY && ::store.isInitialized) {
+                        withContext(NonCancellable + Dispatchers.IO) { store.close() }
+                    }
+                }
+            }
+        } else {
+            loadInitialState(application) {}
+            finishStartup(application)
+        }
+    }
+
+    private fun loadInitialState(application: Application, checkActive: () -> Unit) {
+        mnemonic = AccountIdentity(application).loadOrCreateMnemonic()
+        signSeed = YggCryptoEngine.sha256Bytes(("zdtd-sign:v1:" + mnemonic.joinToString(" ")).toByteArray(Charsets.UTF_8))
+        val signingPublicKeyHex = Ed25519.publicKeyFromSeed(signSeed).toLowerHex()
+        pairing = application.getSharedPreferences("pairing_$signingPublicKeyHex", Context.MODE_PRIVATE)
+        savedRoutes = application.getSharedPreferences("community_routes_$signingPublicKeyHex", Context.MODE_PRIVATE)
+        profile = loadProfile()
+        self = ChatPeer(signingPublicKeyHex, AutoConfig.cryptoIdFor(signingPublicKeyHex),
+            AutoConfig.roleFor(signingPublicKeyHex), System.currentTimeMillis(), "LOCAL", isSelf = true,
+            displayName = profile.displayName, statusText = profile.statusText, avatarBase64 = profile.avatarBase64,
+            profileVersion = profile.version)
         restoreInvitations()
         val storedRooms = roomPrefs.all
         storedRooms.forEach { (id, record) ->
@@ -264,12 +335,19 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 rooms[id] = room
             }
         }
+        store = ChatStore(File(application.filesDir, "zdtd_chat_store.txt"))
+        checkActive()
         store.addPeer(self)
         if (store.messages.value.isEmpty()) addGenesisMessages()
-        viewModelScope.launch { store.messages.collect { recompute() } }
-        viewModelScope.launch { store.peers.collect { recompute() } }
-        viewModelScope.launch { store.conversations.collect { recompute() } }
-        viewModelScope.launch { store.counters.collect { recompute() } }
+        // Legacy private messages used our own key as the conversation ID.
+        store.migrateIncomingConversations(self.publicKeyHex)
+        warmConversationKeys(store.snapshots.value.conversations)
+        recompute(refreshUptime = true)
+    }
+
+    private fun finishStartup(application: Application) {
+        viewModelScope.launch(Dispatchers.Default) { store.snapshots.collect { recompute() } }
+        startAttachmentMaintenance()
         viewModelScope.launch {
             var joined = settings.state.value.communityJoined
             settings.state.collect { preferences ->
@@ -280,9 +358,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     joined = preferences.communityJoined
                     if (!joined) ChatNotifications.dismiss(application, "general")
                     else {
-                        lastHistoryRequestAtMs = 0L
+                        lastHistoryRequestAtMs.set(0L)
                         historyRequestedFrom.clear()
-                        requestHistory()
+                        viewModelScope.launch(Dispatchers.IO) { requestHistory() }
                     }
                 }
                 recompute()
@@ -293,14 +371,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 relayCache.maintain(if (preferences.relay) relayLimitBytes(preferences.relayCacheMiB) else 0L, System.currentTimeMillis())
             }
         }
-        recompute()
-        // Миграция старых данных: входящие личные сообщения, сохранённые с id = мой ключ,
-        // возвращаем настоящему автору, чтобы беседа отображала собеседника.
-        viewModelScope.launch(Dispatchers.IO) {
-            store.messages.value
-                .filter { it.conversationId == self.publicKeyHex && !it.outgoing && it.authorKeyHex.isNotBlank() }
-                .forEach { store.updateConversationId(it.id, it.authorKeyHex) }
-        }
+        _startup.value = ChatStartup.READY
     }
 
     // ------------------------------------------------------------------
@@ -308,38 +379,70 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     // ------------------------------------------------------------------
 
     fun attachTransports(list: List<ChatTransport>) {
+        if (_startup.value != ChatStartup.READY) return
         val next = list.distinctBy { it.name }
-        if (transports == next) return
+        if (requestedTransports == next) return
+        requestedTransports = next
+        transportTransition?.cancel()
+        detachTransportSession()
+        recompute()
+        if (next.isEmpty()) return
+        val previousShutdown = pendingShutdown()
+        transportTransition = viewModelScope.launch {
+            previousShutdown?.join()
+            startTransportSession(next)
+        }
+    }
+
+    private fun detachTransportSession(storeToClose: ChatStore? = null) {
         tickerJob?.cancel()
         tickerJob = null
-        transportJob?.cancel()
-        transports.forEach { old ->
-            runCatching { old.stop() }
-        }
-        transports = next
-        transportsAttached = transports.isNotEmpty()
-        presenceSince = if (transportsAttached) System.currentTimeMillis() else Long.MAX_VALUE
+        val oldJob = transportJob
+        oldJob?.cancel()
+        transportJob = null
+        val old = transports
+        session = TransportSession()
         pollStartedAt = -60_000L
-        if (transportsAttached) startTicker()
-        connectedSince = SystemClock.elapsedRealtime()
         probes.clear()
         historyRequestedFrom.clear()
         pingReplies.clear()
-        synchronized(keyLock) { keys.clear(); answeredChecks.clear() }
         statusById.clear()
         helloReplyAtMs.clear()
-        transports.forEach { statusById[it.name] = TransportStatus(it.name, false, "Ожидание…") }
+        // Все эти лимиты привязаны к маршруту: после смены сети HISTORY_REQ не должен глушиться.
+        lastHistoryRequestAtMs.set(0L)
+        historyRespondedAtMs.clear()
+        roomMetadataReplies.clear()
+        roomHistoryReplies.clear()
+        historyVotes.clear()
+        roomHistoryRequest = null
+        roomMetadataSyncJob?.cancel()
+        roomMetadataSyncJob = null
+        if (old.isNotEmpty() || storeToClose != null) queueShutdown(oldJob, old, storeToClose)
+    }
+
+    private fun startTransportSession(next: List<ChatTransport>) {
+        synchronized(keyLock) { keys.values.forEach { it?.sync?.routeChanged() } }
+        session = TransportSession(next, System.currentTimeMillis(), SystemClock.elapsedRealtime())
+        next.forEach { statusById[it.name] = TransportStatus(it.name, false, "Ожидание…") }
 
         transportJob = viewModelScope.launch {
-            for (transport in transports) {
-                launch {
-                    runCatching { transport.start() }.onFailure {
-                        updateStatus(TransportStatus(transport.name, false, "Ошибка запуска"))
+            for (transport in next) {
+                launch(incomingIO, start = CoroutineStart.UNDISPATCHED) {
+                    try {
+                        transport.incoming.collect { handleIncoming(it) }
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        // Do not stop the other transports if one receive flow fails.
                     }
                 }
                 launch {
-                    runCatching {
-                        transport.incoming.collect { handleIncoming(it) }
+                    try {
+                        transport.start()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        updateStatus(TransportStatus(transport.name, false, "Ошибка запуска"))
                     }
                 }
                 launch {
@@ -348,18 +451,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
             }
-            if (transports.isNotEmpty()) {
-                launch(Dispatchers.IO) {
-                    restoreRoutes()
-                    resendInvitations()
-                    flushPrivateOutbox(routeImproved = true)
-                    delay(1_500)
-                    sendHello()
-                    sendProfile()
-                    requestHistory()
-                }
+            launch(Dispatchers.IO) {
+                restoreRoutes()
+                resendInvitations()
+                flushPrivateOutbox(routeImproved = true)
+                val activeRoom = _activeConversationId.value
+                if (rooms.containsKey(activeRoom)) syncActiveRoomMetadata(activeRoom)
+                delay(1_500)
+                sendHello()
+                sendProfile()
+                requestHistory()
             }
+            launch(Dispatchers.IO) { resumeOutgoingAttachments() }
         }
+        startTicker()
         recompute()
     }
 
@@ -374,9 +479,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     lastHelloAtMs = now
                     sendHello()
                 }
-                if (transports.isNotEmpty() && now - lastHistoryRequestAtMs >= HISTORY_PERIOD_MS) {
-                    requestHistory()
-                }
+                if (transports.isNotEmpty()) requestHistory()
                 val monotonic = SystemClock.elapsedRealtime()
                 if (transports.isNotEmpty() && monotonic - lastPingAt >= 20_000L) {
                     lastPingAt = monotonic
@@ -394,10 +497,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     }
                 }
                 requestKeyCheck(_activeConversationId.value)
+                outgoingAttachments.values.map { it.peer }.distinct().forEach { requestKeyCheck(it) }
                 resendInvitations()
                 flushPrivateOutbox()
-                store.markStalePeers(now)
-                recompute()
+                recompute(refreshUptime = true)
                 delay(TICK_MS)
             }
         }
@@ -478,7 +581,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    private var packedAvatar: Pair<String, String>? = null
+    @Volatile private var packedAvatar: Pair<String, String>? = null
     private fun compactProfileAvatar(source: String): String {
         if (source.length <= AutoConfig.PROFILE_WIRE_AVATAR) return source
         packedAvatar?.takeIf { it.first == source }?.let { return it.second }
@@ -496,13 +599,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     // Отправка
     // ------------------------------------------------------------------
 
-    fun sendText(text: String) {
-        if (!settings.state.value.communityJoined) return
+    fun sendText(text: String) { sendPublicText(text, "") }
+
+    fun sendReply(conversationId: String, text: String, replyToId: String): Boolean {
+        val target = store.findMessage(replyToId)?.takeIf { it.conversationId == conversationId && !it.deleted }
+            ?.replyReference()?.takeIf(ReplyPayload::validTarget) ?: return false
+        return when {
+            conversationId == "general" -> sendPublicText(text, target)
+            conversationId.startsWith("room-") -> sendRoomText(conversationId, text, target)
+            else -> sendPrivateText(conversationId, text, target)
+        }
+    }
+
+    private fun sendPublicText(text: String, target: String): Boolean {
+        if (!settings.state.value.communityJoined) return false
         val body = text.trim()
-        if (ContactInvitation.PREFIX in body || ProtectedRoom.INVITE_PREFIX in body) return
-        if (body.isEmpty() || body.length > AutoConfig.MAX_MESSAGE_CHARS) return
-        val unsigned = signedFrame("MSG", ChatContentCipher.seal(body))
-        val signed = unsigned ?: return
+        if (ContactInvitation.PREFIX in body || ProtectedRoom.INVITE_PREFIX in body) return false
+        if (body.isEmpty() || body.length > AutoConfig.MAX_MESSAGE_CHARS) return false
+        val payload = if (target.isEmpty()) body else ReplyPayload(body, target).encode(self.publicKeyHex)
+        val signed = signedFrame(if (target.isEmpty()) "MSG" else ReplyPayload.TYPE, ChatContentCipher.seal(payload)) ?: return false
         val message = ChatMessage(
             id = signed.id,
             authorKeyHex = self.publicKeyHex,
@@ -512,15 +627,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             timestampMs = signed.timestampMs,
             outgoing = true,
             delivery = if (transports.isEmpty()) "LOCAL" else "SENDING",
-            wire = ChatProtocol.encode(signed)
+            wire = ChatProtocol.encode(signed),
+            replyToId = target,
         )
-        store.addMessage(message)
-        store.incrementSent()
-        dispatchSigned(signed) { accepted ->
+        if (!store.recordOutgoing(message)) return false
+        if (message.delivery == "SENDING") dispatchSigned(signed) { accepted ->
             store.updateDelivery(message.id, if (accepted) "SENT" else "FAILED")
-            recompute()
         }
         recompute()
+        return true
     }
 
     fun sendImage(uri: Uri, conversationId: String = "general") = sendAttachment(uri, AttachmentKind.IMAGE, conversationId)
@@ -528,6 +643,23 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     fun sendVideo(uri: Uri, conversationId: String = "general") = sendAttachment(uri, AttachmentKind.VIDEO, conversationId)
 
     fun sendFile(uri: Uri, conversationId: String = "general") = sendAttachment(uri, AttachmentKind.FILE, conversationId)
+
+    fun sendVoiceNote(conversationId: String, uri: Uri): Boolean {
+        val app = getApplication<Application>()
+        val segments = uri.pathSegments
+        if (uri.scheme != "content" || uri.authority != "${app.packageName}.fileprovider" ||
+            segments.size != 2 || segments.first() != "voice-drafts" ||
+            !segments.last().matches(Regex("voice-[0-9]+\\.m4a")) || sendPolicy(conversationId) == null) return false
+        val draft = File(app.cacheDir, "voice-drafts/${segments.last()}")
+        if (!draft.isFile || !attachmentSends.tryAcquire()) return false
+        viewModelScope.launch(Dispatchers.IO) {
+            prepareAndSendAttachment(uri, AttachmentKind.FILE, conversationId)
+        }.invokeOnCompletion {
+            draft.delete()
+            attachmentSends.release()
+        }
+        return true
+    }
 
     fun dismissAttachmentNotice() {
         attachmentNotice = ""
@@ -565,102 +697,259 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             }
         }.getOrNull() ?: uri.lastPathSegment.orEmpty())
         val declared = runCatching { cr.getType(uri) }.getOrNull().orEmpty()
-        val bytes = runCatching { cr.openInputStream(uri)?.use { it.readBounded() } }.getOrNull()
-        if (bytes == null || bytes.isEmpty()) {
-            reportAttachmentNotice("Не удалось прочитать файл или он больше 20 МБ.")
-            return
-        }
-        val expected = requested.takeIf { it != AttachmentKind.FILE } ?: MediaGuard.declaredKind(declared, name)
-        val media = if (expected == AttachmentKind.FILE) null else MediaGuard.inspect(bytes)
-        if (expected != AttachmentKind.FILE && !MediaGuard.matchesDeclared(media, expected, declared, name)) {
-            reportAttachmentNotice(MEDIA_WARNING)
-            return
-        }
-        val policy = sendPolicy(conversationId) ?: return
-
         val id = ChatProtocol.newId()
-        val kind = media?.kind ?: AttachmentKind.FILE
-        val mime = media?.mime ?: "application/octet-stream"
-        val localDir = File(attachmentsDir, id).apply { mkdirs() }
+        var reserved = ATTACHMENT_RESERVATION_STEP
+        if (!reserveAttachmentDisk(id, reserved)) {
+            reportAttachmentNotice(ATTACHMENT_STORAGE_WARNING)
+            return
+        }
+        val localDir = File(attachmentsDir, id)
         val localFile = File(localDir, "payload")
-        if (runCatching { localFile.writeBytes(bytes) }.isFailure) {
-            localFile.delete()
-            localDir.delete()
-            reportAttachmentNotice("Не удалось сохранить вложение на устройстве.")
-            return
+        val pendingFile = File(localDir, "payload.part")
+        var savedMessage: ChatMessage? = null
+        try {
+            if (!localDir.mkdirs()) throw IOException("attachment directory")
+            val digest = MessageDigest.getInstance("SHA-256")
+            val context = currentCoroutineContext()
+            var size = 0
+            val input = cr.openInputStream(uri) ?: throw IOException("attachment stream")
+            input.use {
+                pendingFile.outputStream().use { output ->
+                    val buffer = ByteArray(32 * 1024)
+                    while (true) {
+                        context.ensureActive()
+                        val n = it.read(buffer)
+                        if (n < 0) break
+                        if (n == 0) throw IOException("empty attachment read")
+                        size += n
+                        if (size > AttachmentWire.MAX_BYTES) {
+                            reportAttachmentNotice("Файл больше 128 МиБ.")
+                            return
+                        }
+                        if (size > reserved) {
+                            reserved = ((size + ATTACHMENT_RESERVATION_STEP - 1) / ATTACHMENT_RESERVATION_STEP) * ATTACHMENT_RESERVATION_STEP
+                            if (!reserveAttachmentDisk(id, reserved)) {
+                                reportAttachmentNotice(ATTACHMENT_STORAGE_WARNING)
+                                return
+                            }
+                        }
+                        digest.update(buffer, 0, n)
+                        output.write(buffer, 0, n)
+                    }
+                    output.fd.sync()
+                }
+            }
+            if (size == 0) {
+                reportAttachmentNotice("Нельзя отправить пустой файл.")
+                return
+            }
+            val expected = requested.takeIf { it != AttachmentKind.FILE } ?: MediaGuard.declaredKind(declared, name)
+            val m4a = expected == AttachmentKind.FILE && MediaGuard.isM4a(name, declared)
+            val largeMedia = size > MediaGuard.MAX_BYTES
+            val media = if (!largeMedia && (expected != AttachmentKind.FILE || m4a)) MediaGuard.inspectFile(pendingFile, m4a) else null
+            if (!largeMedia && ((m4a && media == null) ||
+                    (expected != AttachmentKind.FILE && !MediaGuard.matchesDeclared(media, expected, declared, name)))) {
+                reportAttachmentNotice(MEDIA_WARNING)
+                return
+            }
+            val mime = media?.mime ?: if (largeMedia && expected != AttachmentKind.FILE) {
+                val prefix = if (expected == AttachmentKind.IMAGE) "image/" else "video/"
+                declared.substringBefore(';').trim().lowercase().takeIf { value ->
+                    value.startsWith(prefix) && value.length in (prefix.length + 1)..120 && value.all { it in '!'..'~' }
+                } ?: "$prefix*"
+            } else "application/octet-stream"
+            val policy = sendPolicy(conversationId) ?: return
+            val sha256 = with(AttachmentWire) { digest.digest().toHex() }
+            val manifest = AttachmentWire.v2Manifest(id, name, mime, size, sha256)
+            if (!pendingFile.renameTo(localFile)) throw IOException("attachment rename")
+            val message = ChatMessage(
+                id = "file-$id", authorKeyHex = self.publicKeyHex, authorCryptoId = self.cryptoId, authorRole = self.role,
+                text = "", timestampMs = System.currentTimeMillis(), outgoing = true, delivery = "SENDING",
+                conversationId = conversationId,
+                attachment = ChatAttachment(
+                    id = id, name = name, mime = mime, sizeBytes = size.toLong(),
+                    chunksTotal = manifest.total, localPath = localFile.absolutePath, kind = media?.kind ?: AttachmentKind.FILE,
+                    sha256 = sha256,
+                ),
+            )
+            if (!store.recordOutgoing(message)) {
+                reportAttachmentNotice("Не удалось сохранить сообщение с вложением.")
+                return
+            }
+            savedMessage = message
+            val alias = message.replyReference()
+            if (alias != message.id) store.putMessageAlias(alias, message.id)
+            releaseAttachmentDisk(id) // The completed file is now counted by its on-disk size.
+            sendStoredAttachment(message, localFile, manifest, policy)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            reportAttachmentNotice("Не удалось прочитать или сохранить вложение на устройстве.")
+        } finally {
+            if (savedMessage == null) {
+                pendingFile.delete()
+                localFile.delete()
+                localDir.delete()
+            }
+            releaseAttachmentDisk(id)
         }
-
-        val message = ChatMessage(
-            id = "file-$id", authorKeyHex = self.publicKeyHex, authorCryptoId = self.cryptoId, authorRole = self.role,
-            text = "", timestampMs = System.currentTimeMillis(), outgoing = true, delivery = "SENDING",
-            conversationId = conversationId,
-            attachment = ChatAttachment(
-                id = id, name = name, mime = mime, sizeBytes = bytes.size.toLong(),
-                chunksTotal = AttachmentWire.partCount(bytes.size), localPath = localFile.absolutePath, kind = kind,
-            ),
-        )
-        if (!store.addMessage(message)) {
-            localFile.delete()
-            localDir.delete()
-            reportAttachmentNotice("Не удалось сохранить сообщение с вложением.")
-            return
-        }
-        store.incrementSent()
-        sendStoredAttachment(message, bytes, policy)
     }
 
-    private suspend fun sendStoredAttachment(message: ChatMessage, bytes: ByteArray, policy: SendPolicy) {
-        val attachment = checkNotNull(message.attachment)
-        val total = attachment.chunksTotal
+    private suspend fun sendStoredAttachment(message: ChatMessage, file: File, manifest: AttachmentWire.Manifest,
+        policy: SendPolicy, resume: AttachmentTransferState? = null) {
+        val total = manifest.total
         val conversation = message.conversationId
         val recipient = conversation.takeUnless { it == "general" }.orEmpty()
-        var acceptedWhole = false
-        var progress = 0
-        var shownPercent = 0
+        val pending = if (recipient.isEmpty()) null else OutgoingAttachment(recipient, manifest.sha256, total)
+        if (pending != null) outgoingAttachments[manifest.id] = pending
+        val state = AttachmentTransferState(
+            id = manifest.id, localPath = file.absolutePath, sha256 = manifest.sha256, total = total,
+            conversationId = conversation, outgoing = true,
+        )
+        val sentParts = BitSet(total)
+        // Отказываемся восстанавливаться из состояния с чужим id, хэшем, путём или числом частей.
+        val restorable = resume != null && resume.id == manifest.id && resume.sha256 == manifest.sha256 &&
+            resume.total == total && resume.conversationId == conversation && resume.localPath == file.absolutePath
+        if (restorable && resume != null) {
+            for (index in 0 until total) if (resume.parts[index]) sentParts.set(index)
+        } else store.recordAttachmentTransfer(state)
+        var broadcastAccepted = false
+        var completeAttempts = 0
+        var progress = sentParts.cardinality()
+        var shownPercent = progress * 100 / total
         var singleFrame: ChatFrame? = null
+        var repairBudget = total
+        var rejected = false
+        var sawMissing = false
+        var legacyRetried = false
+        var gapsFromRestart: BitSet? = null
 
-        suspend fun sendParts(routes: List<ChatTransport>): Boolean {
+        fun delivered() = pending?.received == true
+
+        fun mayContinue() = synchronized(keyLock) {
+            if (recipient.isEmpty()) return@synchronized settings.state.value.communityJoined
+            val current = storedKey(recipient)
+            if (policy.key == null) current == null
+            else current?.bytes === policy.key && current.sync?.allowsContinuation() == true
+        }
+
+        suspend fun rememberPart(index: Int) {
+            if (sentParts[index]) return
+            sentParts.set(index)
+            progress = sentParts.cardinality()
+            val percent = progress * 100 / total
+            store.markAttachmentTransferPart(manifest.id, true, index, progress == 1 || percent != shownPercent)
+            if (percent > shownPercent) {
+                shownPercent = percent
+                store.updateAttachmentSend(message.id, progress)
+            }
+        }
+
+        suspend fun sendParts(routes: List<ChatTransport>, missing: BitSet? = null): Boolean = RandomAccessFile(file, "r").use { input ->
             var working = routes
-            for (index in 0 until total) {
-                if (working.isEmpty() || sendPolicy(conversation) != policy) return false
-                if (acceptedWhole && store.findMessage(message.id)?.delivery == "DELIVERED") return true
-                val frame = singleFrame ?: signedFrame("FILE", policy.seal(AttachmentWire.encode(
-                    attachment.id, attachment.name, attachment.mime, bytes, index, total)), recipient) ?: return false
+            var index = missing?.nextSetBit(0) ?: 0
+            var sent = 0
+            while (index in 0 until total) {
+                if (working.isEmpty() || !mayContinue()) return@use false
+                if (pending != null && delivered()) return@use true
+                val frame = singleFrame ?: signedFrame("FILE", policy.seal(AttachmentWire.encodePart(
+                    manifest, index, AttachmentWire.readPart(input, manifest, index))), recipient) ?: return@use false
                 if (total == 1) singleFrame = frame
                 // A broadcast needs coverage on every available transport. Never count a mix of
                 // unrelated successful writes as one complete route.
                 working = if (working.size == 1) working.filter { sendAttachmentFrame(it, frame) } else supervisorScope {
                     working.map { route -> async { route.takeIf { sendAttachmentFrame(route, frame) } } }.awaitAll().filterNotNull()
                 }
-                if (working.isEmpty()) return false
-                progress = maxOf(progress, index + 1)
-                val percent = progress * 100 / total
-                if (percent > shownPercent) {
-                    shownPercent = percent
-                    store.updateAttachmentSend(message.id, progress)
+                if (working.isEmpty()) return@use false
+                rememberPart(index)
+                index = missing?.nextSetBit(index + 1) ?: index + 1
+                if (++sent % 4 == 0 && index in 0 until total) {
+                    delay(if (working.any { it.name == "YGG" || it.name == "LAN" }) 60L else 30L)
                 }
-                if ((index + 1) % 8 == 0 && index + 1 < total && working.any { it.name == "YGG" || it.name == "LAN" }) delay(55)
             }
-            return true
+            working.isNotEmpty()
+        }
+
+        suspend fun awaitFeedback(waitMs: Long = ATTACHMENT_ACK_WAIT_MS): AttachmentWire.Control? {
+            if (delivered()) return AttachmentWire.Control.Received(manifest.reference)
+            val response = withTimeoutOrNull(waitMs) { pending?.feedback?.receive() }
+            if (response is AttachmentWire.Control.Rejected) rejected = true
+            if (response is AttachmentWire.Control.Missing) sawMissing = true
+            return response
         }
 
         try {
-            val routes = attachmentRoutes(recipient, total == 1)
-            if (recipient.isEmpty()) {
-                acceptedWhole = sendParts(routes)
-            } else {
-                var completeAttempts = 0
-                for (route in routes) {
-                    if (store.findMessage(message.id)?.delivery == "DELIVERED" || sendPolicy(conversation) != policy) break
-                    if (!sendParts(listOf(route))) continue
-                    acceptedWhole = true
-                    store.updateAttachmentSend(message.id, total, "WAIT_ACK")
-                    val confirmed = withTimeoutOrNull(2_500L) {
-                        store.messages.first { messages -> messages.any { it.id == message.id && it.delivery == "DELIVERED" } }
-                    } != null
-                    // Old clients consume the same data but do not send a FILE receipt. Limit
-                    // full replay to one alternate route; never turn a timeout into delivery.
-                    if (confirmed || ++completeAttempts >= 2) break
+            withTimeoutOrNull(AttachmentWire.sendTimeoutMs(total)) {
+                val routes = attachmentRoutes(recipient, total == 1)
+                if (restorable && pending != null && !delivered() && sentParts.cardinality() < total) {
+                    // После перезапуска спрашиваем получателя, какие части действительно у него есть:
+                    // список отправленных самим собой частей не доказывает, что они сохранились.
+                    for (route in routes.take(2)) {
+                        val probe = signedFrame("FILE", policy.seal(AttachmentWire.encodeControl(
+                            AttachmentWire.Control.Check(manifest.reference))), recipient) ?: break
+                        if (!sendAttachmentFrame(route, probe)) continue
+                        val response = withTimeoutOrNull(2_000L) { pending.feedback.receive() }
+                        val parts = (response as? AttachmentWire.Control.Missing)?.parts
+                        if (parts != null && !parts.isEmpty && parts.length() <= total) {
+                            gapsFromRestart = parts
+                            sawMissing = true
+                            break
+                        }
+                    }
+                }
+                if (pending == null) {
+                    broadcastAccepted = sendParts(routes)
+                    if (!broadcastAccepted && progress > 0 && mayContinue()) {
+                        // No per-recipient ACK exists for a broadcast. Recover a failed write once.
+                        delay(350L)
+                        broadcastAccepted = sendParts(attachmentRoutes(recipient, total == 1))
+                    }
+                } else {
+                    var gaps = gapsFromRestart
+                    for (route in routes.take(3)) {
+                        if (delivered() || rejected || !mayContinue()) break
+                        val requested = gaps
+                        gaps = null
+                        var completedRound = false
+                        val work = requested ?: BitSet(total).apply { set(0, total); andNot(sentParts) }
+                        if (requested == null || work.cardinality() <= repairBudget) {
+                            if (sendParts(listOf(route), work.takeIf { !it.isEmpty })) {
+                                if (requested != null) repairBudget -= requested.cardinality()
+                                completedRound = true
+                                completeAttempts++
+                                store.updateAttachmentSend(message.id, total, "WAIT_ACK")
+                                awaitFeedback(1_500L)
+                            }
+                        }
+                        if (!completedRound && progress == 0 && requested == null) continue
+                        // Probe even after a failed write: earlier parts may already be on disk.
+                        // Carry the missing set to the next transport instead of starting over.
+                        for (repairAttempt in 0 until 3) {
+                            if (delivered() || rejected || !mayContinue()) break
+                            val probe = signedFrame("FILE", policy.seal(AttachmentWire.encodeControl(
+                                AttachmentWire.Control.Check(manifest.reference))), recipient) ?: break
+                            if (!sendAttachmentFrame(route, probe)) break
+                            val response = awaitFeedback()
+                            if (total == 1 && repairAttempt == 0 && response == null && repairBudget > 0 && !delivered()) {
+                                // The receiver cannot report a missing part if it saw no data at all.
+                                repairBudget--
+                                if (sendParts(listOf(route))) awaitFeedback()
+                                continue
+                            }
+                            val parts = (response as? AttachmentWire.Control.Missing)?.parts ?: continue
+                            gaps = parts
+                            if (parts.cardinality() > repairBudget) break
+                            if (!sendParts(listOf(route), parts)) break
+                            repairBudget -= parts.cardinality()
+                            if (awaitFeedback(1_500L) is AttachmentWire.Control.Received) break
+                        }
+                    }
+                    // Старый получатель не умеет missing-v2: после полного круга досылаем файл целиком.
+                    if (!delivered() && !rejected && !sawMissing && !legacyRetried && mayContinue() && routes.isNotEmpty()) {
+                        legacyRetried = true
+                        sendParts(listOf(routes.first()))
+                        awaitFeedback(1_500L)
+                    }
                 }
             }
         } catch (cancelled: CancellationException) {
@@ -668,7 +957,59 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         } catch (_: Exception) {
             // The local copy stays available in the bubble even if the transfer failed.
         } finally {
-            store.updateAttachmentSend(message.id, progress, if (acceptedWhole) "SENT" else "FAILED")
+            if (pending != null) {
+                outgoingAttachments.remove(manifest.id, pending)
+                pending.feedback.close()
+            }
+            store.updateAttachmentSend(message.id, progress, if (broadcastAccepted) "SENT" else "FAILED")
+            if (delivered() || broadcastAccepted) store.forgetAttachmentTransfer(manifest.id, true)
+            else store.recordAttachmentTransfer(state.copy(parts = sentParts))
+        }
+        if (pending != null && !delivered()) {
+            reportAttachmentNotice(when {
+                rejected -> "Получатель не смог проверить или сохранить вложение."
+                completeAttempts > 0 -> "Не получено подтверждение сохранения файла. Убедитесь, что у собеседника обновлено приложение, и отправьте файл ещё раз."
+                else -> "Не удалось передать файл. Проверьте соединение и попробуйте ещё раз."
+            })
+        }
+    }
+
+    /**
+     * Поднять незавершённые отправки после перезапуска или смены транспорта. Состояние на диске
+     * сверяется с сообщением и реальным файлом: подменённый id/sha256 не восстанавливается.
+     */
+    private suspend fun resumeOutgoingAttachments() {
+        synchronized(attachmentResumeLock) {
+            if (attachmentResumeRunning) return
+            attachmentResumeRunning = true
+        }
+        try {
+            // Статус транспорта приходит из потока асинхронно; не начинаем досылку без маршрута.
+            var waited = 0
+            while (transports.isNotEmpty() && transports.none { statusById[it.name]?.available == true } && waited < 3_000) {
+                delay(50)
+                waited += 50
+            }
+            for (state in store.outgoingAttachmentTransfers()) {
+                if (transports.isEmpty() || !currentCoroutineContext().isActive) break
+                val message = store.findMessage("file-${state.id}") ?: continue
+                val attachment = message.attachment ?: continue
+                if (!message.outgoing || message.deleted || message.delivery == "DELIVERED" ||
+                    attachment.id != state.id || attachment.sha256 != state.sha256 ||
+                    attachment.localPath != state.localPath || outgoingAttachments.containsKey(state.id)) continue
+                val file = File(state.localPath)
+                if (!file.isFile || file.length() !in 1L..AttachmentWire.MAX_BYTES.toLong()) continue
+                val sha = withContext(Dispatchers.IO) { file.inputStream().use(AttachmentWire::sha256) }
+                if (sha != state.sha256) continue
+                val manifest = runCatching {
+                    AttachmentWire.v2Manifest(state.id, attachment.name, attachment.mime, file.length().toInt(), sha)
+                }.getOrNull() ?: continue
+                if (manifest.total != state.total) continue
+                val policy = sendPolicy(state.conversationId) ?: continue
+                sendStoredAttachment(message, file, manifest, policy, resume = state)
+            }
+        } finally {
+            synchronized(attachmentResumeLock) { attachmentResumeRunning = false }
         }
     }
 
@@ -705,9 +1046,12 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val policy = sendPolicy(message.conversationId) ?: return
         val mine = message.reactions.firstOrNull { it.authorKeyHex == self.publicKeyHex && it.emoji == emoji }
         val effectiveEmoji = if (mine != null) "" else emoji
-        store.addReaction(messageId, ChatReaction(effectiveEmoji, self.publicKeyHex), remove = mine != null)
+        store.addReaction(message.id, ChatReaction(effectiveEmoji, self.publicKeyHex), remove = mine != null)
         val peer = message.conversationId.takeUnless { it == "general" }.orEmpty()
-        val inner = FieldCodec.encode(listOf(messageId, effectiveEmoji, if (mine != null) "1" else "0"))
+        // Отправитель знает файл как file-<nonce>, получатель как file-<хэш>: шлём общий id.
+        val target = message.replyReference()
+        if (target != message.id) store.putMessageAlias(target, message.id)
+        val inner = FieldCodec.encode(listOf(target, effectiveEmoji, if (mine != null) "1" else "0"))
         signedFrame("REACTION", policy.seal(inner), peer)?.let { dispatchSigned(it) }
         recompute()
     }
@@ -718,22 +1062,30 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     fun openConversation(id: String) {
         val safeId = id.lowercase().takeIf { it in rooms.keys || validPeerKey(it) } ?: "general"
-        if (validPeerKey(safeId)) {
-            val peer = store.peers.value.firstOrNull { it.publicKeyHex == safeId }
-            store.ensureConversation(
-                safeId,
-                displayName = peer?.displayName.orEmpty(),
-                cryptoId = peer?.cryptoId.orEmpty()
-            )
-        }
+        if (validPeerKey(safeId)) synchronized(keyLock) { storedKey(safeId) }
         _activeConversationId.value = safeId
+        markReadInStore(safeId)
         if (safeId != "general" || settings.state.value.communityJoined) {
-            store.markConversationRead(safeId)
             ChatNotifications.dismiss(getApplication<Application>(), safeId)
         }
         requestKeyCheck(safeId)
         syncActiveRoomMetadata(safeId)
         recompute()
+    }
+
+    /** Пометить активную беседу прочитанной: разделитель и бейдж берут счётчик из этой же отметки. */
+    fun markActiveConversationRead() {
+        val id = _activeConversationId.value
+        val safeId = id.lowercase().takeIf { it in rooms.keys || validPeerKey(it) } ?: "general"
+        markReadInStore(safeId)
+        recompute()
+    }
+
+    /** Отметка прочитанного пишется в хранилище теми же данными, что и при открытии беседы. */
+    private fun markReadInStore(id: String) {
+        if (id == "general" && !settings.state.value.communityJoined) return
+        val peer = store.peers.value.firstOrNull { it.publicKeyHex == id }
+        store.markConversationRead(id, peer?.displayName.orEmpty(), peer?.cryptoId.orEmpty())
     }
 
     fun createRoom(name: String): String? {
@@ -800,18 +1152,84 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun syncActiveRoomMetadata(id: String) {
         roomMetadataSyncJob?.cancel()
+        roomHistoryRequest = if (rooms.containsKey(id)) id to ChatProtocol.newId() else null
+        val token = roomHistoryRequest?.second ?: return
         roomMetadataSyncJob = if (!rooms.containsKey(id)) null else viewModelScope.launch(Dispatchers.IO) {
-            var first = true
+            // Короткий начальный burst, дальше редкие фоновые повторы, пока комната открыта.
+            val steps = longArrayOf(1_000L, 3_000L, 8_000L, 15_000L, 30_000L, ROOM_HISTORY_RETRY_MS)
+            var attempt = 0
             while (isActive) {
                 val room = rooms[id] ?: break
                 if (transports.isNotEmpty()) {
-                    signedFrame("ROOM_MSG", room.sealMetadataQuery(self.publicKeyHex))?.let { sendToAll(it) }
+                    signedFrame("ROOM_MSG", room.sealMetadataQuery(self.publicKeyHex))?.let { dispatchSigned(it) }
+                    val known = store.messages.value.asReversed().asSequence().filter { it.conversationId == id }
+                        .map { it.id }.filter(ConversationKeySync::validNonce)
+                        .take(ProtectedRoom.HISTORY_KNOWN_LIMIT).joinToString("\n")
+                    signedFrame(ProtectedRoom.HISTORY_TYPE, room.sealHistory(self.publicKeyHex, "", token, known))?.let { dispatchSigned(it) }
                 }
-                // A quick retry helps a newly established overlay route, then poll only the open room.
-                delay(if (first) 3_000L else 45_000L)
-                first = false
+                delay(steps[minOf(attempt, steps.lastIndex)])
+                if (attempt < steps.lastIndex) attempt++
             }
         }
+    }
+
+    private fun handleRoomHistory(frame: ChatFrame, sender: String, now: Long) {
+        if (frame.timestampMs !in now - 60_000L..now + AutoConfig.MAX_FUTURE_SKEW_MS) return
+        val (id, payload) = FieldCodec.decode(frame.text, 2) ?: return
+        val room = rooms[id] ?: return
+        val (token, wires) = room.openHistory(sender, frame.toKeyHex, payload) ?: return
+        if (frame.toKeyHex.isEmpty()) {
+            if (!allowPeerRequest(roomHistoryReplies, "$id:$sender", SystemClock.elapsedRealtime(), 30_000L)) return
+            val known = wires.lineSequence().toHashSet()
+            val messages = store.messages.value.asReversed().asSequence().filter {
+                it.conversationId == id && !it.deleted && (it.wire.isNotEmpty() || it.revisionWire.isNotEmpty()) &&
+                    it.timestampMs >= now - ROOM_HISTORY_WINDOW_MS
+            }.take(ROOM_HISTORY_LIMIT)
+            val batch = ArrayList<String>()
+            var batchSize = 0
+            fun flush() {
+                if (batch.isEmpty()) return
+                val body = room.sealHistory(self.publicKeyHex, sender, token, batch.joinToString("\n"))
+                signedFrame(ProtectedRoom.HISTORY_TYPE, body, sender)?.let { dispatchSigned(it) }
+                batch.clear()
+                batchSize = 0
+            }
+            for (message in messages) {
+                for (wire in listOf(message.wire.takeUnless { message.deleted || message.id in known }.orEmpty(), message.revisionWire)) {
+                    if (wire.isEmpty() || wire.length > ProtectedRoom.HISTORY_WIRE_LIMIT) continue
+                    if (batchSize + wire.length + 1 > ProtectedRoom.HISTORY_WIRE_LIMIT) flush()
+                    batch += wire
+                    batchSize += wire.length + 1
+                }
+            }
+            flush()
+            return
+        }
+        if (roomHistoryRequest != (id to token)) return
+        val accepted = ArrayList<ChatMessage>()
+        val edits = ArrayList<ChatFrame>()
+        for (wire in wires.lineSequence().take(ROOM_HISTORY_LIMIT * 2)) {
+            val original = ChatProtocol.decode(wire, AutoConfig.ROOM_ID) ?: continue
+            // Историю комнаты может вернуть любой участник: подпись и ключ комнаты
+            // подтверждают настоящего автора сообщения, а не отправителя HISTORY.
+            if (original.fromKeyHex == self.publicKeyHex || original.toKeyHex.isNotEmpty() ||
+                original.timestampMs !in now - ROOM_HISTORY_WINDOW_MS..now + AutoConfig.MAX_FUTURE_SKEW_MS) continue
+            val (originalRoom, encrypted) = FieldCodec.decode(original.text, 2) ?: continue
+            if (original.type == "ROOM_MSG") {
+                if (originalRoom != id || store.findMessage(original.id) != null || !ChatProtocol.verify(original)) continue
+                // Сообщение запечатано его настоящим автором, а не участником, вернувшим HISTORY.
+                val author = original.fromKeyHex
+                val body = room.openMessage(author, encrypted)?.takeUnless { it.target == original.id } ?: continue
+                accepted += ChatMessage(original.id, author, AutoConfig.cryptoIdFor(author), AutoConfig.roleFor(author),
+                    body.text, original.timestampMs, outgoing = false, delivery = "SYNCED", conversationId = id,
+                    replyToId = body.target, wire = wire)
+            } else if (original.type in setOf("MSG_EDIT", "MSG_DELETE") && originalRoom == id && ChatProtocol.verify(original)) {
+                edits += original
+            }
+        }
+        if (roomHistoryRequest != (id to token) || !rooms.containsKey(id)) return
+        store.addSyncedMessages(accepted).forEach(::applyEarlyMutation)
+        edits.forEach { handleMutation(it, sender) }
     }
 
     private fun sendRoomMetadata(room: ProtectedRoom, change: RoomMetadataChange, to: String = "") {
@@ -827,7 +1245,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 val current = rooms[room.id] ?: return
                 val changes = listOf(RoomMetadataField.NAME to packet.name, RoomMetadataField.AVATAR to packet.avatar)
                     .mapNotNull { (field, known) -> current.metadata(field)?.takeIf { known == null || known < it.revision } }
-                if (changes.isNotEmpty() && allowPeerRequest(roomMetadataReplies, room.id, SystemClock.elapsedRealtime(), 2_000L)) {
+                if (changes.isNotEmpty() && allowPeerRequest(roomMetadataReplies, "${room.id}:$sender", SystemClock.elapsedRealtime(), 2_000L)) {
                     for (change in changes) sendRoomMetadata(current, change, sender)
                 }
             }
@@ -861,16 +1279,20 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
-    fun sendRoomText(id: String, text: String): Boolean {
+    fun sendRoomText(id: String, text: String): Boolean = sendRoomText(id, text, "")
+
+    private fun sendRoomText(id: String, text: String, target: String): Boolean {
         val room = rooms[id] ?: return false
         val body = text.trim()
         if (body.isEmpty() || body.length > AutoConfig.MAX_MESSAGE_CHARS || ProtectedRoom.INVITE_PREFIX in body || ContactInvitation.PREFIX in body) return false
-        val frame = signedFrame("ROOM_MSG", room.seal(self.publicKeyHex, body)) ?: return false
+        val payload = if (target.isEmpty()) room.seal(self.publicKeyHex, body)
+            else room.sealReply(self.publicKeyHex, ReplyPayload(body, target))
+        val frame = signedFrame("ROOM_MSG", payload) ?: return false
         val hasTransport = transports.isNotEmpty()
-        store.addMessage(ChatMessage(frame.id, self.publicKeyHex, self.cryptoId, self.role, body, frame.timestampMs,
-            outgoing = true, delivery = if (hasTransport) "SENDING" else "LOCAL", conversationId = id))
-        store.incrementSent()
-        if (hasTransport) dispatchSigned(frame) { sent -> store.updateDelivery(frame.id, if (sent) "SENT" else "FAILED"); recompute() }
+        if (!store.recordOutgoing(ChatMessage(frame.id, self.publicKeyHex, self.cryptoId, self.role, body, frame.timestampMs,
+                outgoing = true, delivery = if (hasTransport) "SENDING" else "LOCAL", conversationId = id, replyToId = target,
+                wire = ChatProtocol.encode(frame)))) return false
+        if (hasTransport) dispatchSigned(frame) { sent -> store.updateDelivery(frame.id, if (sent) "SENT" else "FAILED") }
         recompute()
         return true
     }
@@ -924,15 +1346,17 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val edit = frame.type == "MSG_EDIT"
         if ((edit && (text.isBlank() || text.length > AutoConfig.MAX_MESSAGE_CHARS)) || (!edit && text.isNotEmpty())) return
         val change = Mutation(id, chat, author, frame, text.takeIf { edit })
-        if (store.findMessage(id) != null) applyMutation(change)
-        else synchronized(earlyMutations) {
+        val hasMessage = synchronized(earlyMutations) {
+            if (store.findMessage(id) != null) return@synchronized true
             val index = Triple(id, chat, author)
             val old = earlyMutations[index]
             if (old == null || (old.text != null && old.frame.timestampMs <= frame.timestampMs)) {
                 if (earlyMutations.size >= 96 && old == null) earlyMutations.remove(earlyMutations.keys.first())
                 earlyMutations[index] = change
             }
+            false
         }
+        if (hasMessage) applyMutation(change)
     }
 
     private fun applyMutation(change: Mutation) {
@@ -944,7 +1368,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             ?.let(::applyMutation)
     }
 
-    fun sendPrivateText(peerKeyHex: String, text: String): Boolean {
+    fun sendPrivateText(peerKeyHex: String, text: String): Boolean = sendPrivateText(peerKeyHex, text, "")
+
+    private fun sendPrivateText(peerKeyHex: String, text: String, target: String): Boolean {
         if (!validPeerKey(peerKeyHex)) return false
         val body = text.trim()
         if (ContactInvitation.PREFIX in body || ProtectedRoom.INVITE_PREFIX in body) return false
@@ -955,8 +1381,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (status != ConversationSecurity.NO_KEY && status != ConversationSecurity.VERIFIED && status != ConversationSecurity.WAITING) return false
             SendPolicy(stored?.bytes)
         }
-        val payload = FieldCodec.encode(listOf(self.publicKeyHex, body))
-        val frame = signedFrame("MSG", policy.seal(payload), peerKeyHex) ?: return false
+        val payload = if (target.isEmpty()) FieldCodec.encode(listOf(self.publicKeyHex, body)) else ReplyPayload(body, target).encode(self.publicKeyHex)
+        val frame = signedFrame(if (target.isEmpty()) "MSG" else ReplyPayload.TYPE, policy.seal(payload), peerKeyHex) ?: return false
         val message = ChatMessage(
             id = frame.id,
             authorKeyHex = self.publicKeyHex,
@@ -967,11 +1393,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             outgoing = true,
             delivery = PrivateOutbox.QUEUED,
             conversationId = peerKeyHex,
-            wire = ChatProtocol.encode(frame)
+            wire = ChatProtocol.encode(frame),
+            replyToId = target,
         )
-        if (!store.addMessage(message)) return false
-        store.incrementSent()
-        flushPrivateOutbox(peerKeyHex)
+        if (!store.recordOutgoing(message)) return false
+        viewModelScope.launch(Dispatchers.IO) { flushPrivateOutbox(peerKeyHex) }
         recompute()
         return true
     }
@@ -994,7 +1420,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (dest !in online && policy.key == null) continue
             if (!outbox.claim(msg.id, now, routeImproved)) continue
             val frame = ChatProtocol.decode(msg.wire, AutoConfig.ROOM_ID)
-            if (frame == null || frame.type != "MSG" || frame.toKeyHex != dest || frame.id != msg.id || frame.fromKeyHex != self.publicKeyHex) {
+            if (frame == null || !isTextFrame(frame.type) || frame.toKeyHex != dest || frame.id != msg.id || frame.fromKeyHex != self.publicKeyHex) {
                 store.updateDelivery(msg.id, "FAILED")
                 continue
             }
@@ -1002,7 +1428,6 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (opened == null) { store.updateDelivery(msg.id, "KEY_CHANGED"); continue }
             dispatchSigned(frame) { accepted ->
                 store.updateDelivery(msg.id, if (accepted) PrivateOutbox.WAIT_ACK else PrivateOutbox.QUEUED)
-                recompute()
             }
             if (policy.key != null) {
                 transportJob?.let { parent ->
@@ -1205,19 +1630,25 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun storedKey(peer: String): StoredKey? {
         if (keys.containsKey(peer)) return keys[peer]
         val file = File(keysDir, "$peer.key")
-        val loaded = try {
-            StoredKey(AtomicFile(file).openRead().bufferedReader().use { reader ->
-                val chars = CharArray(128)
-                val count = reader.read(chars)
-                if (count <= 0 || reader.read() != -1) null else ConversationCipher.importKey(String(chars, 0, count))
-            })
-        } catch (_: java.io.FileNotFoundException) {
-            if (file.exists() || File(keysDir, "$peer.key.bak").exists()) StoredKey(null) else null
-        } catch (_: java.io.IOException) {
-            StoredKey(null)
-        }
+        val backup = File(keysDir, "$peer.key.bak")
+        val loaded = readKeyBytes(file)?.let(::StoredKey)
+            ?: readKeyBytes(backup)?.let { restored ->
+                // Основной файл пропал или порвался: валидная копия восстанавливает проверку шифрования.
+                if (persistKey(peer, restored)) StoredKey(restored) else null
+            }
+            ?: if (file.exists() || backup.exists()) StoredKey(null) else null
         keys[peer] = loaded
         return loaded
+    }
+
+    private fun readKeyBytes(file: File): ByteArray? = try {
+        if (!file.isFile) null else file.bufferedReader(Charsets.UTF_8).use { reader ->
+            val chars = CharArray(128)
+            val count = reader.read(chars)
+            if (count <= 0 || reader.read() != -1) null else ConversationCipher.importKey(String(chars, 0, count))
+        }
+    } catch (_: Exception) {
+        null
     }
 
     private fun persistKey(peer: String, key: ByteArray): Boolean = runCatching {
@@ -1244,6 +1675,10 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         stored.sync?.status(SystemClock.elapsedRealtime()) ?: ConversationSecurity.LOCAL_KEY_ERROR
     }
 
+    private fun warmConversationKeys(conversations: List<ChatConversation>) = synchronized(keyLock) {
+        for (conversation in conversations) if (validPeerKey(conversation.id)) storedKey(conversation.id)
+    }
+
     private fun sendPolicy(peer: String): SendPolicy? = synchronized(keyLock) {
         if (peer == "general") return@synchronized if (settings.state.value.communityJoined) SendPolicy(null) else null
         if (!validPeerKey(peer)) return@synchronized null
@@ -1261,10 +1696,14 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     private fun requestKeyCheck(peer: String, eager: Boolean = false) {
         if (!validPeerKey(peer) || transports.isEmpty()) return
-        val token = synchronized(keyLock) { storedKey(peer)?.sync?.poll(SystemClock.elapsedRealtime(), eager) } ?: return
+        val now = SystemClock.elapsedRealtime()
+        val (token, alternate) = synchronized(keyLock) {
+            val sync = storedKey(peer)?.sync ?: return@synchronized null
+            sync.poll(now, eager)?.let { it to sync.needsAlternateRoute(now) }
+        } ?: return
         signedFrame(ConversationKeySync.QUERY, token, peer)?.let { frame ->
             dispatchSigned(frame)
-            if (security(peer) == ConversationSecurity.WAITING) tryViaPeers(frame)
+            if (alternate) tryViaPeers(frame)
         }
     }
 
@@ -1277,7 +1716,8 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 if (answeredChecks.size >= 256 && peer !in answeredChecks) answeredChecks.remove(answeredChecks.keys.first())
                 answeredChecks[peer] = now
                 // Не кэшируем отсутствие ключа при незапрошенном опросе от незнакомца.
-                val stored = if (peer in keys || File(keysDir, "$peer.key").exists()) storedKey(peer) else null
+                val stored = if (peer in keys || File(keysDir, "$peer.key").exists() ||
+                    File(keysDir, "$peer.key.bak").exists()) storedKey(peer) else null
                 stored?.bytes?.let { ConversationKeySync.makeProof(it, frame.room, token, peer, self.publicKeyHex) }
                     ?: ConversationKeySync.NO_KEY
             }
@@ -1298,7 +1738,11 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 }
                 ok
             }
-            if (accepted) { recompute(); flushPrivateOutbox(peer, routeImproved = true) }
+            if (accepted) {
+                recompute()
+                flushPrivateOutbox(peer, routeImproved = true)
+                viewModelScope.launch(Dispatchers.IO) { resumeOutgoingAttachments() }
+            }
         }
     }
 
@@ -1382,7 +1826,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         when (forwarded.leg) {
             ForwardLeg.REQUEST -> if (settings.state.value.relay && store.peers.value.any { it.publicKeyHex == outer.fromKeyHex } &&
                 forwarding.allowRequest(forwarded, clock)) {
-                if (forwarded.inner.type == "MSG") withContext(Dispatchers.IO) {
+                if (isTextFrame(forwarded.inner.type)) withContext(Dispatchers.IO) {
                     val preferences = settings.state.value
                     if (preferences.relay) relayCache.enqueueValidated(forwarded.inner, relayLimitBytes(preferences.relayCacheMiB), System.currentTimeMillis())
                 }
@@ -1415,21 +1859,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     // ------------------------------------------------------------------
 
     private fun requestHistory(toKeyHex: String = "") {
+        if (transports.isEmpty()) return
         if (toKeyHex.isEmpty() && !settings.state.value.communityJoined) return
         val now = System.currentTimeMillis()
         if (toKeyHex.isEmpty()) {
-            if (now - lastHistoryRequestAtMs < HISTORY_PERIOD_MS) return
-            lastHistoryRequestAtMs = now
+            val previous = lastHistoryRequestAtMs.get()
+            if (now - previous < HISTORY_PERIOD_MS || !lastHistoryRequestAtMs.compareAndSet(previous, now)) return
         } else if (!allowPeerRequest(historyRequestedFrom, toKeyHex, now, HISTORY_PERIOD_MS)) return
         val requestId = ChatProtocol.newId()
         val frame = signedFrame(
             "HISTORY_REQ",
             ChatContentCipher.seal(
                 FieldCodec.encode(listOf(requestId, (now - HISTORY_WINDOW_MS).toString(), HISTORY_LIMIT.toString()))
-            )
-        )?.copy(toKeyHex = toKeyHex) ?: return
-        val signed = runCatching { ChatProtocol.sign(frame, signSeed) }.getOrNull() ?: return
-        dispatchSigned(signed)
+            ), toKeyHex
+        ) ?: return
+        dispatchSigned(frame)
     }
 
     private fun respondHistory(requestId: String, sinceMs: Long, toKeyHex: String) {
@@ -1457,10 +1901,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                 "HISTORY",
                 ChatContentCipher.seal(
                     FieldCodec.encode(listOf(requestId, index.toString(), batches.size.toString(), payload))
-                )
-            )?.copy(toKeyHex = toKeyHex) ?: continue
-            val signed = runCatching { ChatProtocol.sign(frame, signSeed) }.getOrNull() ?: continue
-            dispatchSigned(signed)
+                ), toKeyHex
+            ) ?: continue
+            dispatchSigned(frame)
         }
     }
 
@@ -1474,7 +1917,21 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         true
     }
 
-    private fun processHistoryBatch(fromKeyHex: String, text: String) {
+    /** Голоса нужны только для недавних/conflicting версий; без капа они растут бесконечно. */
+    private fun rememberHistoryVote(id: String, hash: String, voter: String) = synchronized(historyVotes) {
+        if (historyVotes.size >= MAX_HISTORY_VOTE_IDS && !historyVotes.containsKey(id)) {
+            historyVotes.remove(historyVotes.keys.first())
+        }
+        val byHash = historyVotes.computeIfAbsent(id) { ConcurrentHashMap() }
+        if (byHash.size >= MAX_HISTORY_VOTE_HASHES && !byHash.containsKey(hash)) {
+            byHash.remove(byHash.keys.first())
+        }
+        val voters = byHash.computeIfAbsent(hash) { Collections.newSetFromMap(ConcurrentHashMap()) }
+        if (voters.size >= MAX_HISTORY_VOTE_VOTERS && voter !in voters) voters.remove(voters.first())
+        voters.add(voter)
+    }
+
+    private suspend fun processHistoryBatch(fromKeyHex: String, text: String) {
         val fields = FieldCodec.decode(ChatContentCipher.open(text) ?: text, 4) ?: return
         val batchIndex = fields[1].toIntOrNull() ?: return
         val batchTotal = fields[2].toIntOrNull() ?: return
@@ -1482,7 +1939,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val raw = runCatching {
             String(Base64.getDecoder().decode(fields[3]), Charsets.UTF_8)
         }.getOrNull() ?: return
-        for (wire in raw.lines()) {
+        val accepted = ArrayList<ChatMessage>(HISTORY_BATCH_SIZE)
+        fun flush() {
+            if (accepted.isEmpty()) return
+            store.addSyncedMessages(accepted).forEach(::applyEarlyMutation)
+            accepted.clear()
+        }
+        val context = currentCoroutineContext()
+        for (wire in raw.lineSequence()) {
+            context.ensureActive()
             if (wire.isBlank() || wire.length > AutoConfig.MAX_FRAME_BYTES) continue
             val frame = ChatProtocol.decode(wire, AutoConfig.ROOM_ID) ?: continue
             if (!runCatching { ChatProtocol.verify(frame) }.getOrDefault(false)) continue
@@ -1498,41 +1963,40 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
             if (!isPrivate && !settings.state.value.communityJoined) continue
             // Личную историю может дослать только её первоначальный отправитель.
             if (isPrivate && author != fromKeyHex) continue
-            if (frame.type == "MSG_EDIT" || frame.type == "MSG_DELETE") { handleMutation(frame, author); continue }
-            if (frame.type != "MSG") continue
-            val opened = openIncomingPayload(frame, author) ?: continue
-            val plaintext = if (isPrivate) privateMessageBody(opened, author) ?: continue else opened
-            if (plaintext.length > AutoConfig.MAX_MESSAGE_CHARS) continue
+            if (frame.type == "MSG_EDIT" || frame.type == "MSG_DELETE") {
+                flush()
+                handleMutation(frame, author)
+                continue
+            }
+            if (!isTextFrame(frame.type)) continue
+            val messageBody = openMessageBody(frame, author) ?: continue
             val hash = AutoConfig.sha256Hex(wire)
-            val byHash = historyVotes.computeIfAbsent(frame.id) { ConcurrentHashMap() }
-            byHash.computeIfAbsent(hash) { Collections.newSetFromMap(ConcurrentHashMap()) }.add(fromKeyHex)
+            rememberHistoryVote(frame.id, hash, fromKeyHex)
             val local = store.findMessage(frame.id)
             if (local != null) {
                 // Разные версии одного id: пока не наберём большинство, локальный текст не трогаем.
                 if (local.wire == wire || local.wire.isEmpty()) continue
-                if (isPrivate || byHash[hash].orEmpty().size < 2) continue
+                val votes = synchronized(historyVotes) {
+                    historyVotes[frame.id]?.get(hash)?.size ?: 0
+                }
+                if (isPrivate || votes < 2) continue
             }
-            if (isPrivate) {
-                store.ensureConversation(
-                    author,
-                    cryptoId = AutoConfig.cryptoIdFor(author)
-                )
-            }
-            val message = ChatMessage(
+            accepted += ChatMessage(
                 id = frame.id,
                 authorKeyHex = frame.fromKeyHex,
                 authorCryptoId = AutoConfig.cryptoIdFor(frame.fromKeyHex),
                 authorRole = AutoConfig.roleFor(frame.fromKeyHex),
-                text = plaintext,
+                text = messageBody.text,
                 timestampMs = frame.timestampMs,
                 outgoing = false,
                 delivery = "SYNCED",
                 conversationId = if (isPrivate) author else "general",
-                wire = wire
+                wire = wire,
+                replyToId = messageBody.target,
             )
-            if (store.addMessage(message)) applyEarlyMutation(message)
         }
-        recompute()
+        context.ensureActive()
+        flush()
     }
 
     // ------------------------------------------------------------------
@@ -1544,8 +2008,7 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         if (frame.type == ContactInvitation.QR) return // код предназначен только для обмена вне транспорта
         if (frame.room != AutoConfig.ROOM_ID) return
         if (frame.toKeyHex.isNotEmpty() && !frame.toKeyHex.equals(self.publicKeyHex, ignoreCase = true)) return
-        if (!withContext(Dispatchers.Default) { ChatProtocol.verify(frame) }) return
-
+        if ((frame.type == "ROOM_MSG" || frame.type == ProtectedRoom.HISTORY_TYPE) && rooms.isEmpty()) return
         val nowCheck = System.currentTimeMillis()
         if (frame.timestampMs > nowCheck + AutoConfig.MAX_FUTURE_SKEW_MS ||
             frame.timestampMs < nowCheck - AutoConfig.MAX_PAST_SKEW_MS
@@ -1553,13 +2016,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
         val key = frame.fromKeyHex.trim().lowercase()
         if (key.isEmpty() || key == self.publicKeyHex) return
+        if (!withContext(Dispatchers.Default) { ChatProtocol.verify(frame) }) return
         if (frame.type == ForwardedFrame.TYPE) {
             handleForwarded(incoming)
             return
         }
         if (frame.type == CallSignal.TYPE) {
             if (callController.isInitialized() && CallSignal.validTime(frame.timestampMs, nowCheck)) {
-                CallSignal.open(frame, ::callKey)?.let { calls.receive(key, it) }
+                val signal = CallSignal.open(frame, ::callKey) ?: return
+                withContext(Dispatchers.Main.immediate) { calls.receive(key, signal) }
             }
             return
         }
@@ -1617,32 +2082,33 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
                     return
                 }
                 if (frame.toKeyHex.isNotEmpty()) return
-                val plaintext = room.open(key, payload) ?: return
-                val message = ChatMessage(frame.id, key, peer.cryptoId, peer.role, plaintext, frame.timestampMs,
-                    outgoing = false, delivery = "RECEIVED", conversationId = id)
+                val messageBody = room.openMessage(key, payload)?.takeUnless { it.target == frame.id } ?: return
+                val message = ChatMessage(frame.id, key, peer.cryptoId, peer.role, messageBody.text, frame.timestampMs,
+                    outgoing = false, delivery = "RECEIVED", conversationId = id, replyToId = messageBody.target,
+                    wire = ChatProtocol.encode(frame))
                 if (store.recordIncoming(message, peer)) {
                     applyEarlyMutation(message)
                     notifyIncoming(message, peer)
                 }
             }
-            "MSG" -> {
+            ProtectedRoom.HISTORY_TYPE -> handleRoomHistory(frame, key, now)
+            "MSG", ReplyPayload.TYPE -> {
                 val isPrivate = frame.toKeyHex.equals(self.publicKeyHex, ignoreCase = true)
                 if (!isPrivate && !settings.state.value.communityJoined) return
-                val opened = openIncomingPayload(frame, key) ?: return
                 val conversationId = if (isPrivate) key else "general"
-                val plain = if (isPrivate) privateMessageBody(opened, key) ?: return else opened
-                if (plain.isBlank() || plain.length > AutoConfig.MAX_MESSAGE_CHARS) return
+                val messageBody = openMessageBody(frame, key) ?: return
                 val message = ChatMessage(
                     id = frame.id,
                     authorKeyHex = key,
                     authorCryptoId = AutoConfig.cryptoIdFor(key),
                     authorRole = AutoConfig.roleFor(key),
-                    text = plain,
+                    text = messageBody.text,
                     timestampMs = frame.timestampMs,
                     outgoing = false,
                     delivery = "RECEIVED",
                     conversationId = conversationId,
-                    wire = ChatProtocol.encode(frame)
+                    wire = ChatProtocol.encode(frame),
+                    replyToId = messageBody.target,
                 )
                 val duplicate = store.findMessage(frame.id)
                 if (duplicate == null) {
@@ -1724,8 +2190,15 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         recompute()
     }
 
-    private fun privateMessageBody(opened: String, author: String): String? =
-        FieldCodec.decode(opened, 2)?.takeIf { it[0].equals(author, ignoreCase = true) }?.get(1)
+    private fun openMessageBody(frame: ChatFrame, author: String): ReplyPayload? {
+        val isPrivate = frame.toKeyHex.isNotEmpty()
+        val opened = (if (frame.type == ReplyPayload.TYPE && !isPrivate) ChatContentCipher.open(frame.text)
+            else openIncomingPayload(frame, author)) ?: return null
+        if (frame.type == ReplyPayload.TYPE) return ReplyPayload.decode(opened, author)?.takeUnless { it.target == frame.id }
+        val text = if (isPrivate) FieldCodec.decode(opened, 2)?.takeIf { it[0].equals(author, ignoreCase = true) }?.get(1)
+            else opened
+        return text?.takeIf { it.isNotBlank() && it.length <= AutoConfig.MAX_MESSAGE_CHARS }?.let { ReplyPayload(it) }
+    }
 
     private fun notifyIncoming(message: ChatMessage, peer: ChatPeer) {
         val app = getApplication<Application>() as? ZdtChatApp ?: return
@@ -1750,134 +2223,284 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         val privateChat = frame.toKeyHex.isNotEmpty()
         if (!privateChat && !settings.state.value.communityJoined) return
         val opened = openIncomingPayload(frame, fromKey) ?: return
-        val fields = FieldCodec.decode(opened, 7)
-        if (fields == null) {
-            if (privateChat) AttachmentWire.receiptId(opened)?.let { wireId ->
-                store.updateAttachmentSend("file-$wireId", 0, "DELIVERED", confirmedBy = fromKey)
-            }
+        val chunk = AttachmentWire.decodePart(opened)
+        if (chunk == null) {
+            if (privateChat) handleAttachmentControl(fromKey, frame.toKeyHex.lowercase(), opened)
             return
         }
-        val chunk = AttachmentWire.decode(fields) ?: return
         val (wireId, name, mime, wireSize, index, total) = chunk
+        val manifest = chunk.manifest
         val size = wireSize.toLong()
         val conversation = if (privateChat) fromKey else "general"
-        val id = AutoConfig.sha256Hex("attachment:$fromKey:${frame.toKeyHex.lowercase()}:$wireId").take(32)
+        val id = localAttachmentId(fromKey, frame.toKeyHex.lowercase(), wireId)
         val messageId = "file-$id"
         val existingMessage = store.findMessage(messageId)
         if (existingMessage?.deleted == true) return
+        if (wireId != id) store.putMessageAlias("file-$wireId", messageId)
         val existing = existingMessage?.attachment
         if (existing != null) {
-            if (existing.name != name || existing.mime != mime || existing.sizeBytes != size || existing.chunksTotal != total || existing.warning.isNotBlank()) return
+            if (existing.name != name || existing.mime != mime || existing.sizeBytes != size || existing.chunksTotal != total ||
+                existing.sha256 != manifest.sha256) return
+            if (existing.warning.isNotBlank()) {
+                if (privateChat) rejectAttachment(fromKey, id, manifest.reference)
+                return
+            }
             if (existing.localPath.isNotBlank()) {
-                if (privateChat && index == total - 1 && File(existing.localPath).isFile) sendAttachmentReceipt(fromKey, id, wireId)
+                if (privateChat && index == total - 1 && savedAttachmentExists(existing)) sendAttachmentReceipt(fromKey, id, manifest.reference)
                 return
             }
         }
 
-        val kind = MediaGuard.declaredKind(mime, name)
+        val kind = if (size > MediaGuard.MAX_BYTES) AttachmentKind.FILE else MediaGuard.declaredKind(mime, name)
         fun incomingMessage(attachment: ChatAttachment) = ChatMessage(
             id = messageId, authorKeyHex = fromKey, authorCryptoId = peer.cryptoId, authorRole = peer.role,
             text = "", timestampMs = frame.timestampMs, outgoing = false, delivery = "RECEIVED",
             conversationId = conversation, attachment = attachment,
         )
-        val attachment = ChatAttachment(id, name, mime, size, total, kind = kind)
+        val attachment = ChatAttachment(id, name, mime, size, total, kind = kind, sha256 = manifest.sha256)
         val output = File(File(attachmentsDir, id), "payload")
+        val stage = File(output.parentFile, "payload.part")
 
-        fun finish(bytes: ByteArray?) {
-            if (!privateChat && !settings.state.value.communityJoined) return
-            val warning = when {
-                bytes == null || bytes.size.toLong() != size -> "Не удалось собрать файл."
-                kind != AttachmentKind.FILE && !MediaGuard.matchesDeclared(MediaGuard.inspect(bytes), kind, mime, name) -> MEDIA_WARNING
-                runCatching { output.parentFile?.mkdirs(); output.writeBytes(bytes) }.isFailure -> "Не удалось сохранить файл."
-                else -> ""
-            }
-            val path = output.absolutePath.takeIf { warning.isEmpty() }.orEmpty()
-            val stored = if (existing == null) {
-                store.recordIncoming(incomingMessage(attachment.copy(chunksReceived = total, localPath = path, warning = warning)), peer)
-            } else store.recordAttachment(id, total, total, path, warning)
-            val completed = if (stored && path.isNotEmpty()) store.findMessage(messageId)?.takeIf { it.attachment?.localPath == path } else null
-            if (completed == null) {
-                output.delete()
-                output.parentFile?.delete()
-            } else {
-                if (privateChat) sendAttachmentReceipt(fromKey, id, wireId)
-                notifyIncoming(completed, peer)
-            }
+        fun recordResult(received: Int, path: String, warning: String): Boolean = if (existing == null) {
+            store.recordIncoming(incomingMessage(attachment.copy(chunksReceived = received, localPath = path, warning = warning)), peer)
+        } else store.recordAttachment(id, received, total, path, warning)
+
+        fun fail(received: Int, warning: String) {
+            recordResult(received, "", warning)
+            if (privateChat) rejectAttachment(fromKey, id, manifest.reference)
         }
 
-        // Don't create a cache directory or write bytes twice for an inline file.
-        if (total == 1) {
-            finish(chunk.bytes)
-            return
-        }
-
-        val now = SystemClock.elapsedRealtime()
-        val expired = transferParts.filterValues { now - it.touched > 15 * 60_000L }
-        expired.forEach { (expiredId, transfer) ->
-            val expiredDir = File(incomingPartsDir, expiredId)
-            transfer.parts.forEach { File(expiredDir, "$it.part").delete() }
-            expiredDir.delete()
-            transferParts.remove(expiredId)
-        }
         val transfer = transferParts[id] ?: run {
-            if (transferParts.size >= 8) return
-            IncomingTransfer(name, mime, size, total, conversation).also { transferParts[id] = it }
+            if (transferParts.size >= MAX_INCOMING_TRANSFERS || transferParts.values.count { it.peer == fromKey } >= 2 ||
+                transferParts.values.sumOf { it.assembly.manifest.size.toLong() } + size > MAX_INCOMING_ATTACHMENT_BYTES ||
+                !reserveAttachmentDisk(id, size)) {
+                if (privateChat) rejectAttachment(fromKey, id, manifest.reference)
+                return
+            }
+            val prepared = runCatching {
+                val parent = checkNotNull(stage.parentFile)
+                if (!parent.isDirectory && !parent.mkdirs()) throw IOException("attachment staging directory")
+                RandomAccessFile(stage, "rw").use { it.setLength(size) }
+            }.isSuccess
+            if (!prepared) {
+                stage.delete()
+                stage.parentFile?.delete()
+                releaseAttachmentDisk(id)
+                fail(0, ATTACHMENT_STORAGE_WARNING)
+                return
+            }
+            val created = IncomingTransfer(AttachmentWire.Assembly(stage, manifest), fromKey)
+            transferParts[id] = created
+            store.recordAttachmentTransfer(AttachmentTransferState(
+                id = id, localPath = stage.absolutePath, sha256 = manifest.sha256, total = total,
+                conversationId = conversation, outgoing = false,
+            ))
+            created
         }
-        if (transfer.name != name || transfer.mime != mime || transfer.size != size || transfer.total != total || transfer.conversation != conversation) return
-        if (index in transfer.parts) return
-        val dir = File(incomingPartsDir, id).apply { mkdirs() }
-        val part = File(dir, "$index.part")
-        if (runCatching { part.writeBytes(chunk.bytes) }.isFailure) {
-            part.delete()
-            if (transfer.parts.isEmpty()) { transferParts.remove(id); dir.delete() }
+        val assembly = transfer.assembly
+        if (assembly.manifest != manifest) return
+        val added = runCatching { assembly.add(chunk) }.getOrElse {
+            discardAttachmentTransfer(id)
+            fail(assembly.count, ATTACHMENT_STORAGE_WARNING)
             return
         }
-        transfer.parts.add(index)
-        transfer.touched = now
-        if (transfer.parts.size == total) {
-            val complete = runCatching {
-                val bytes = ByteArray(size.toInt())
-                var offset = 0
-                for (i in 0 until total) {
-                    val piece = File(dir, "$i.part")
-                    java.io.DataInputStream(piece.inputStream()).use { input ->
-                        val length = piece.length()
-                        check(length in 1..(bytes.size - offset).toLong())
-                        input.readFully(bytes, offset, length.toInt())
-                        check(input.read() == -1)
-                        offset += length.toInt()
+        if (!added) return
+        transfer.touched = SystemClock.elapsedRealtime()
+        val received = assembly.count
+        val percentChanged = assembly.complete || received == 1 || received * 100 / total != (received - 1) * 100 / total
+        store.markAttachmentTransferPart(id, false, chunk.index, percentChanged)
+        if (!assembly.complete) {
+            if (existing == null) {
+                if (!store.recordIncoming(incomingMessage(attachment.copy(chunksReceived = received)), peer)) {
+                    discardAttachmentTransfer(id)
+                    if (privateChat) rejectAttachment(fromKey, id, manifest.reference)
+                }
+            } else if (received * 100 / total != existing.chunksReceived * 100 / total) {
+                store.recordAttachment(id, received, total, "", persist = false)
+            }
+            return
+        }
+
+        var committed = false
+        try {
+            if (!privateChat && !settings.state.value.communityJoined) return
+            val warning = try {
+                when {
+                    !assembly.verify() -> "Проверка целостности файла не прошла. Попросите отправить его ещё раз."
+                    kind != AttachmentKind.FILE && !MediaGuard.matchesDeclared(MediaGuard.inspectFile(stage), kind, mime, name) -> MEDIA_WARNING
+                    size <= MediaGuard.MAX_BYTES && mime == "audio/mp4" &&
+                        (!MediaGuard.isM4a(name, mime) || MediaGuard.inspectFile(stage, m4a = true) == null) -> MEDIA_WARNING
+                    else -> {
+                        RandomAccessFile(stage, "rw").use { it.fd.sync() }
+                        if (stage.renameTo(output)) "" else ATTACHMENT_STORAGE_WARNING
                     }
                 }
-                check(offset == bytes.size)
-                bytes
-            }.getOrNull()
-            transfer.parts.forEach { File(dir, "$it.part").delete() }
-            dir.delete()
-            transferParts.remove(id)
-            finish(complete)
-        } else if (existing == null) {
-            store.recordIncoming(incomingMessage(attachment.copy(chunksReceived = transfer.parts.size)), peer)
-        } else if (transfer.parts.size * 100 / total != existing.chunksReceived * 100 / total) {
-            store.recordAttachment(id, transfer.parts.size, total, "", persist = false)
+            } catch (_: Exception) {
+                ATTACHMENT_STORAGE_WARNING
+            }
+            if (warning.isNotEmpty()) {
+                fail(received, warning)
+                return
+            }
+            val path = output.absolutePath
+            val stored = recordResult(received, path, "")
+            val completed = if (stored) store.findMessage(messageId)?.takeIf { it.attachment?.localPath == path } else null
+            if (completed == null) {
+                fail(received, ATTACHMENT_STORAGE_WARNING)
+                return
+            }
+            committed = true
+            if (privateChat) sendAttachmentReceipt(fromKey, id, manifest.reference)
+            notifyIncoming(completed, peer)
+        } finally {
+            if (!committed) output.delete()
+            discardAttachmentTransfer(id)
         }
     }
 
-    private fun sendAttachmentReceipt(peer: String, localId: String, wireId: String) {
-        if (!allowPeerRequest(attachmentReceipts, localId, SystemClock.elapsedRealtime(), 1_000L)) return
-        val key = synchronized(keyLock) { storedKey(peer) }
-        if (key != null && key.bytes == null) return
-        val sealed = runCatching { SendPolicy(key?.bytes).seal(AttachmentWire.receipt(wireId)) }.getOrNull() ?: return
-        signedFrame("FILE", sealed, peer)?.let { dispatchSigned(it) }
+    private fun localAttachmentId(sender: String, recipient: String, wireId: String) =
+        AutoConfig.sha256Hex("attachment:$sender:$recipient:$wireId").take(32)
+
+    private fun savedAttachmentExists(attachment: ChatAttachment): Boolean = attachment.localPath.isNotEmpty() &&
+        attachment.warning.isEmpty() && attachment.chunksReceived == attachment.chunksTotal &&
+        File(attachment.localPath).let { it.isFile && it.length() == attachment.sizeBytes }
+
+    private fun handleAttachmentControl(fromKey: String, recipient: String, opened: String) {
+        when (val control = AttachmentWire.decodeControl(opened)) {
+            null -> AttachmentWire.receiptId(opened)?.let {
+                store.updateAttachmentSend("file-$it", 0, "DELIVERED", confirmedBy = fromKey)
+            }
+            is AttachmentWire.Control.Received -> if (store.updateAttachmentSend("file-${control.ref.id}", 0, "DELIVERED",
+                    confirmedBy = fromKey, confirmedDigest = control.ref.sha256)) {
+                outgoingAttachments[control.ref.id]?.let { pending ->
+                    pending.received = true
+                    pending.feedback.trySend(control)
+                }
+            }
+            is AttachmentWire.Control.Missing, is AttachmentWire.Control.Rejected -> {
+                val pending = outgoingAttachments[control.ref.id] ?: return
+                if (pending.peer == fromKey && pending.digest == control.ref.sha256 &&
+                    (control !is AttachmentWire.Control.Missing || control.parts.length() <= pending.total)) {
+                    pending.feedback.trySend(control)
+                }
+            }
+            is AttachmentWire.Control.Check -> {
+                val id = localAttachmentId(fromKey, recipient, control.ref.id)
+                val existing = store.findMessage("file-$id")?.takeUnless { it.deleted }?.attachment ?: return
+                if (existing.sha256 != control.ref.sha256) return
+                when {
+                    savedAttachmentExists(existing) -> sendAttachmentReceipt(fromKey, id, control.ref)
+                    else -> {
+                        // Живая сборка потеряна при перезапуске — отвечаем по сохранённым битам,
+                        // но только если id, хэш и число частей совпадают с запросом.
+                        val missing = transferParts[id]?.assembly?.takeIf { it.manifest.reference == control.ref }?.missing()
+                            ?: store.attachmentTransfer(id, outgoing = false)?.let { saved ->
+                                val expectedChat = if (recipient.isEmpty()) "general" else fromKey
+                                if (saved.sha256 != control.ref.sha256 || saved.total != existing.chunksTotal ||
+                                    saved.total <= 0 || saved.conversationId != expectedChat) null else BitSet(saved.total).apply {
+                                    set(0, saved.total)
+                                    andNot(saved.parts)
+                                }
+                            }
+                        if (missing == null || missing.isEmpty) {
+                            // Нечего досылать — только теперь отказ, как у старых клиентов.
+                            if (existing.warning.isNotEmpty()) rejectAttachment(fromKey, id, control.ref)
+                            return
+                        }
+                        val payload = AttachmentWire.encodeControl(AttachmentWire.Control.Missing(control.ref, missing))
+                        sendAttachmentReply(fromKey, "parts:$id", payload)
+                    }
+                }
+            }
+        }
     }
 
-    private fun InputStream.readBounded(): ByteArray? {
-        val output = ByteArrayOutputStream()
-        val buffer = ByteArray(16 * 1024)
-        while (true) {
-            val n = read(buffer)
-            if (n < 0) return output.toByteArray()
-            if (output.size() + n > MAX_ATTACHMENT_BYTES) return null
-            output.write(buffer, 0, n)
+    private fun sendAttachmentReceipt(peer: String, localId: String, ref: AttachmentWire.Reference) =
+        sendAttachmentReply(peer, "ack:$localId", if (ref.sha256.isEmpty()) AttachmentWire.receipt(ref.id)
+        else AttachmentWire.encodeControl(AttachmentWire.Control.Received(ref)))
+
+    private fun rejectAttachment(peer: String, localId: String, ref: AttachmentWire.Reference) {
+        if (ref.sha256.isNotEmpty()) sendAttachmentReply(peer, "reject:$localId",
+            AttachmentWire.encodeControl(AttachmentWire.Control.Rejected(ref)))
+    }
+
+    private fun sendAttachmentReply(peer: String, limitKey: String, payload: String) {
+        if (!allowPeerRequest(attachmentReceipts, limitKey, SystemClock.elapsedRealtime(), 1_000L)) return
+        val key = synchronized(keyLock) { storedKey(peer) }
+        if (key != null && key.bytes == null) return
+        val sealed = runCatching { SendPolicy(key?.bytes).seal(payload) }.getOrNull() ?: return
+        signedFrame("FILE", sealed, peer)?.let { reply ->
+            viewModelScope.launch(Dispatchers.IO) {
+                if (!attachmentReplies.tryAcquire()) return@launch
+                try {
+                    supervisorScope { transports.map { async { sendAttachmentFrame(it, reply) } }.awaitAll() }
+                } finally {
+                    attachmentReplies.release()
+                }
+            }
+        }
+    }
+
+    private fun reserveAttachmentDisk(id: String, size: Long): Boolean = synchronized(attachmentDiskLock) {
+        if (!attachmentsDir.isDirectory && !attachmentsDir.mkdirs()) return@synchronized false
+        val directories = attachmentsDir.listFiles() ?: return@synchronized false
+        val used = directories.sumOf { File(it, "payload").length() }
+        val previous = attachmentDiskReservations[id]
+        val reserved = attachmentDiskReservations.values.sum() - (previous ?: 0)
+        if ((previous == null && directories.size >= MAX_ATTACHMENT_DIRECTORIES) || used + reserved + size > MAX_ATTACHMENT_DISK_BYTES ||
+            attachmentsDir.usableSpace < size - (previous ?: 0) + reserved + ATTACHMENT_DISK_HEADROOM) return@synchronized false
+        attachmentDiskReservations[id] = size
+        true
+    }
+
+    private fun releaseAttachmentDisk(id: String) = synchronized(attachmentDiskLock) { attachmentDiskReservations.remove(id) }
+
+    private fun discardAttachmentTransfer(id: String) {
+        val stage = transferParts.remove(id)?.assembly?.file ?: return
+        stage.delete()
+        stage.parentFile?.delete()
+        releaseAttachmentDisk(id)
+        store.forgetAttachmentTransfer(id, outgoing = false)
+    }
+
+    private fun startAttachmentMaintenance() = viewModelScope.launch(fileIO) {
+        store.messages.value.filter { message ->
+            !message.outgoing && message.id.startsWith("file-") && message.attachment?.let {
+                message.id == "file-${it.id}" && it.localPath.isEmpty() && it.chunksTotal > 0 && it.warning.isEmpty() && it.id !in transferParts
+            } == true
+        }.forEach { message -> message.attachment?.let {
+            store.recordAttachment(it.id, it.chunksReceived, it.chunksTotal, "", ATTACHMENT_INCOMPLETE_WARNING)
+        } }
+        while (isActive) {
+            val now = SystemClock.elapsedRealtime()
+            // После перезапуска живой сборки нет, но сохранённые биты нужны для ответа на Check.
+            // Очень старые записи больше не актуальны и мешают новым передачам с тем же id.
+            store.incomingAttachmentTransfers().forEach { saved ->
+                if (saved.id !in transferParts &&
+                    System.currentTimeMillis() - saved.startedAtMs > ATTACHMENT_IDLE_TIMEOUT_MS) {
+                    store.recordAttachment(saved.id, saved.parts.cardinality(), saved.total, "", ATTACHMENT_INCOMPLETE_WARNING)
+                    store.forgetAttachmentTransfer(saved.id, outgoing = false)
+                }
+            }
+            transferParts.filterValues { now - it.touched > ATTACHMENT_STALLED_MS }.forEach { (id, transfer) ->
+                store.recordAttachment(id, transfer.assembly.count, transfer.assembly.manifest.total, "", ATTACHMENT_INCOMPLETE_WARNING)
+                discardAttachmentTransfer(id)
+            }
+            // A killed process may leave staging files. Retain any payload still linked from chat history.
+            synchronized(attachmentDiskLock) {
+                val cutoff = System.currentTimeMillis() - ATTACHMENT_IDLE_TIMEOUT_MS
+                val livePaths = store.messages.value.mapNotNull { it.attachment?.localPath }.toHashSet()
+                attachmentsDir.listFiles()?.forEach { dir ->
+                    if (dir.name !in attachmentDiskReservations && ConversationKeySync.validNonce(dir.name)) {
+                        val stage = File(dir, "payload.part")
+                        if (stage.isFile && stage.lastModified() < cutoff) stage.delete()
+                        val payload = File(dir, "payload")
+                        if (payload.isFile && payload.lastModified() < cutoff && payload.absolutePath !in livePaths) payload.delete()
+                        dir.delete() // Non-empty directories are left intact.
+                    }
+                }
+            }
+            delay(60_000)
         }
     }
 
@@ -1893,65 +2516,92 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
         recompute()
     }
 
-    private fun activePeers(now: Long): List<ChatPeer> = if (transportsAttached) {
-        store.onlinePeers(now).filter { it.isSelf || it.lastSeenAtMs >= presenceSince }
-    } else listOf(self)
+    private fun activePeers(now: Long, known: List<ChatPeer> = store.snapshots.value.peers,
+                            current: TransportSession = session): List<ChatPeer> =
+        if (current.transports.isEmpty()) listOf(self) else known.filter {
+            it.isSelf || (it.lastSeenAtMs >= current.presenceSince && now - it.lastSeenAtMs <= AutoConfig.PEER_TIMEOUT_MS)
+        }
 
-    private fun recompute() {
+    private fun recompute(refreshUptime: Boolean = false) = synchronized(uiStateLock) {
         val now = System.currentTimeMillis()
-        val counters = store.counters.value
+        val snapshot = store.snapshots.value
+        val counters = snapshot.counters
+        val previous = _uiState.value
         val communityJoined = settings.state.value.communityJoined
-        val online = activePeers(now)
-        val statuses = transports.map { statusById[it.name] ?: TransportStatus(it.name, false, "Нет статуса") }
+        val activeId = _activeConversationId.value
+        val currentProfile = profile
+        val current = session
+        val attached = current.transports.isNotEmpty()
+        val online = activePeers(now, snapshot.peers, current)
+        val onlineCount = online.count { !it.isSelf }
+        val statuses = current.transports.map { statusById[it.name] ?: TransportStatus(it.name, false, "Нет статуса") }
         val availableCount = statuses.count { it.available }
-        val hasRemotePeers = online.any { !it.isSelf }
+        val hasRemotePeers = onlineCount > 0
         val roundNow = SystemClock.elapsedRealtime()
         val probing = statuses.any { it.probing } || roundNow - pollStartedAt in 0..8_000L
         val external = statuses.any { it.available && it.name != "LAN" }
         val label = when {
-            !transportsAttached -> "Подключение…"
+            !attached -> "Подключение…"
             hasRemotePeers && !external && statuses.any { it.name == "LAN" && it.available } -> "Локальная сеть"
             hasRemotePeers -> "В сети"
-            probing || (transportsAttached && roundNow - connectedSince < 22_000L && !external) -> "Подключение…"
+            probing || (roundNow - current.connectedSince < 22_000L && !external) -> "Подключение…"
             availableCount == 0 -> "Нет соединения"
             !hasRemotePeers -> "Ожидание пиров"
             else -> "В сети"
         }
+        val messages = if (displayedHistory === snapshot.messages && previous.activeConversationId == activeId &&
+            previous.communityJoined == communityJoined) previous.messages else {
+            displayedHistory = snapshot.messages
+            if (!communityJoined && activeId == "general") emptyList()
+            else snapshot.messages.filter { it.conversationId == activeId }
+        }
+        if (indexedSummaries !== snapshot.conversations) {
+            indexedSummaries = snapshot.conversations
+            summariesById = snapshot.conversations.associateBy { it.id }
+        }
+        val conversations = synchronized(keyLock) {
+            snapshot.conversations.asSequence()
+                .filter { it.id != self.publicKeyHex && !it.id.startsWith("room-") && (communityJoined || it.id != "general") }
+                .map { summary ->
+                    val stored = keys[summary.id]
+                    val status = if (stored == null) ConversationSecurity.NO_KEY
+                        else stored.sync?.status(roundNow) ?: ConversationSecurity.LOCAL_KEY_ERROR
+                    if (status == summary.security) summary else summary.copy(security = status)
+                }.toMutableList()
+        }
+        for (room in rooms.values) {
+            val summary = summariesById[room.id] ?: ChatConversation(room.id, ChatType.ROOM)
+            conversations += summary.copy(type = ChatType.ROOM, displayName = room.name, peerKeyHex = "", avatarBase64 = room.avatarBase64)
+        }
         _uiState.value = ChatUiState(
             self = self.copy(
-                displayName = profile.displayName,
-                statusText = profile.statusText,
-                avatarBase64 = profile.avatarBase64,
-                profileVersion = profile.version
+                displayName = currentProfile.displayName,
+                statusText = currentProfile.statusText,
+                avatarBase64 = currentProfile.avatarBase64,
+                profileVersion = currentProfile.version
             ),
-            messages = store.messages.value.filter {
-                it.conversationId == _activeConversationId.value && (communityJoined || it.conversationId != "general")
-            },
-            onlinePeers = online,
-            onlineCount = online.count { !it.isSelf },
+            messages = messages,
+            onlinePeers = if (previous.onlinePeers == online) previous.onlinePeers else online,
+            onlineCount = onlineCount,
             transports = statuses,
             connectionLabel = label,
             sentCount = counters.sent,
             receivedCount = counters.received,
-            uptimeMs = maxOf(0L, now - counters.startedAtMs),
-            statusText = if (!transportsAttached) {
+            uptimeMs = if (refreshUptime) maxOf(0L, now - counters.startedAtMs) else previous.uptimeMs,
+            statusText = if (!attached) {
                 "Авто-конфигурация…"
             } else {
-                "Активные транспорты: $availableCount/${statuses.size} • онлайн: ${online.count { !it.isSelf }}"
+                "Активные транспорты: $availableCount/${statuses.size} • онлайн: $onlineCount"
             },
-            peerCount = store.peers.value.size,
-            me = profile,
-            conversations = store.conversations.value.filter { it.id != self.publicKeyHex && !it.id.startsWith("room-") && (communityJoined || it.id != "general") }
-                .map { it.copy(security = security(it.id)) } + rooms.values.map { room ->
-                    val summary = store.conversations.value.firstOrNull { it.id == room.id } ?: ChatConversation(room.id, ChatType.ROOM)
-                    summary.copy(type = ChatType.ROOM, displayName = room.name, peerKeyHex = "", avatarBase64 = room.avatarBase64)
-                },
-            activeConversationId = _activeConversationId.value,
-            knownPeers = store.peers.value,
+            peerCount = snapshot.peers.size,
+            me = currentProfile,
+            conversations = if (previous.conversations == conversations) previous.conversations else conversations,
+            activeConversationId = activeId,
+            knownPeers = snapshot.peers,
             attachmentNotice = attachmentNotice,
             peerLatencies = probes.snapshot(roundNow),
             pollingPeers = probing,
-            qrRepairPeer = synchronized(keyLock) { repairOffer?.second },
+            qrRepairPeer = repairOffer?.second,
             communityJoined = communityJoined,
         )
     }
@@ -1963,10 +2613,9 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
 
     override fun onCleared() {
         if (callController.isInitialized()) calls.foreground(false)
-        tickerJob?.cancel()
-        transportJob?.cancel()
-        transports.forEach { runCatching { it.stop() } }
-        store.close()
+        transportTransition?.cancel()
+        if (_startup.value == ChatStartup.READY) detachTransportSession(storeToClose = store)
+        else startupJob?.let { queueShutdown(it, emptyList(), null) }
     }
 
     private fun addGenesisMessages() {
@@ -2002,16 +2651,53 @@ class ChatViewModel(application: Application) : AndroidViewModel(application) {
     private fun ByteArray.toLowerHex(): String = joinToString("") { "%02x".format(it) }
 
     private companion object {
+        // The native core is process-wide. Teardown survives ViewModel cancellation, and
+        // a replacement ViewModel must not reopen the core/store before its predecessor stops.
+        val shutdownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val shutdownLock = Any()
+        var shutdownTail: Job? = null
+
+        fun pendingShutdown(): Job? = synchronized(shutdownLock) { shutdownTail?.takeUnless { it.isCompleted } }
+
+        fun queueShutdown(oldJob: Job?, old: List<ChatTransport>, storeToClose: ChatStore?) {
+            synchronized(shutdownLock) {
+                val predecessor = shutdownTail
+                shutdownTail = shutdownScope.launch {
+                    predecessor?.join()
+                    // Closing sockets can be what unblocks a canceled sender/receiver.
+                    old.forEach { runCatching { it.stop() } }
+                    oldJob?.join()
+                    storeToClose?.close()
+                }
+            }
+        }
+
         const val TICK_MS = 4_000L
         const val HELLO_REPLY_COOLDOWN_MS = 60_000L
         const val HISTORY_PERIOD_MS = 120_000L
         const val HISTORY_RESPOND_COOLDOWN_MS = 60_000L
         const val HISTORY_WINDOW_MS = 30L * 24 * 60 * 60 * 1000
         const val HISTORY_LIMIT = 200
+        const val ROOM_HISTORY_LIMIT = 16
+        const val ROOM_HISTORY_WINDOW_MS = 24 * 60 * 60_000L
         const val HISTORY_BATCH_SIZE = 8
         const val HISTORY_BATCH_WIRE_BYTES = 16_000
-        const val MAX_ATTACHMENT_BYTES = MediaGuard.MAX_BYTES
-        const val MEDIA_WARNING = "Вложение заблокировано: формат не поддерживается, не совпадает с содержимым или файл повреждён. Поддерживаются JPEG, PNG и MP4."
+        const val ROOM_HISTORY_RETRY_MS = 60_000L
+        const val MAX_HISTORY_VOTE_IDS = 512
+        const val MAX_HISTORY_VOTE_HASHES = 16
+        const val MAX_HISTORY_VOTE_VOTERS = 64
+        const val MAX_INCOMING_TRANSFERS = 8
+        const val MAX_INCOMING_ATTACHMENT_BYTES = 256L * 1024 * 1024
+        const val MAX_ATTACHMENT_DISK_BYTES = 512L * 1024 * 1024
+        const val ATTACHMENT_DISK_HEADROOM = 16L * 1024 * 1024
+        const val ATTACHMENT_RESERVATION_STEP = 4L * 1024 * 1024
+        const val MAX_ATTACHMENT_DIRECTORIES = 512
+        const val ATTACHMENT_IDLE_TIMEOUT_MS = 15L * 60_000
+        const val ATTACHMENT_STALLED_MS = 2L * 60_000
+        const val ATTACHMENT_ACK_WAIT_MS = 6_000L
+        const val ATTACHMENT_STORAGE_WARNING = "Не удалось сохранить вложение: проверьте свободное место и лимит хранилища файлов."
+        const val ATTACHMENT_INCOMPLETE_WARNING = "Получены не все части файла. Попросите отправить его ещё раз."
+        const val MEDIA_WARNING = "Вложение заблокировано: формат не поддерживается, не совпадает с содержимым или файл повреждён. Поддерживаются JPEG, PNG, MP4 и M4A."
         const val MAX_AVATAR_BASE64 = 60_000
     }
 }

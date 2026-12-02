@@ -161,10 +161,9 @@ object ChatProtocol {
     private fun hasValidShape(frame: ChatFrame): Boolean {
         if (frame.type !in VALID_TYPES) return false
         if (frame.room.isBlank() || frame.id.isBlank() || frame.id.length > 128) return false
-        // Addressed MSG wraps UTF-8 text twice (FieldCodec then GCM/base64). A valid 2000-character
-        // message can exceed the short control-frame budget. The plaintext limit is checked on open.
-        val limit = if (frame.type == "MSG" && frame.toKeyHex.isNotEmpty()) 16_000 else AutoConfig.maxTextChars(frame.type)
-        if (frame.text.length > limit) return false
+        // Encrypted UTF-8 messages need more space than short control frames; on open the app
+        // enforces the separate plaintext character limit.
+        if (frame.text.length > AutoConfig.maxTextChars(frame.type)) return false
         if (frame.signature.length > 256) return false
         if (frame.timestampMs <= 0L) return false
         if (!isHexKey(frame.fromKeyHex)) return false
@@ -176,8 +175,8 @@ object ChatProtocol {
 
     /** Типы кадров, проходящие общую проверку формы. */
     val VALID_TYPES: Set<String> = setOf(
-        "MSG", "HELLO", "ACK", "REACTION", "PROFILE", "FILE", "HISTORY_REQ", "HISTORY",
-        "PING", "PONG", "ROOM_MSG", "PEER_HINTS", "MSG_EDIT", "MSG_DELETE", CallSignal.TYPE, ForwardedFrame.TYPE,
+        "MSG", ReplyPayload.TYPE, "HELLO", "ACK", "REACTION", "PROFILE", "FILE", "HISTORY_REQ", "HISTORY",
+        "PING", "PONG", "ROOM_MSG", ProtectedRoom.HISTORY_TYPE, "PEER_HINTS", "MSG_EDIT", "MSG_DELETE", CallSignal.TYPE, ForwardedFrame.TYPE,
         ConversationKeySync.QUERY, ConversationKeySync.REPLY, ContactInvitation.QR, ContactInvitation.ACCEPT
     )
 

@@ -36,4 +36,26 @@ class MediaGuardTest {
         assertNull(MediaGuard.inspect(movie(0)))
         assertNull(MediaGuard.inspect(movie(1) + byteArrayOf(0)))
     }
+
+    @Test fun recorderM4aIsInspectableAsAFileButVideoDisguisedAsAudioIsRejected() {
+        fun box(tag: String, body: ByteArray): ByteArray = ByteBuffer.allocate(8 + body.size)
+            .putInt(8 + body.size).put(tag.toByteArray(Charsets.US_ASCII)).put(body).array()
+        fun track(handler: String): ByteArray = box("trak", box("mdia", box("hdlr",
+            ByteArray(8) + handler.toByteArray(Charsets.US_ASCII) + ByteArray(12))))
+        fun movie(tracks: ByteArray): ByteArray = box("ftyp", "mp420000".toByteArray()) +
+            box("mdat", byteArrayOf(1)) + box("moov", tracks)
+        val file = kotlin.io.path.createTempFile("recorder", ".m4a").toFile()
+        try {
+            assertTrue(MediaGuard.isM4a("recording.m4a", "audio/mp4"))
+            assertTrue(MediaGuard.isM4a("recording.M4A", ""))
+            assertFalse(MediaGuard.isM4a("recording.mp4", "audio/mp4"))
+            assertEquals(AttachmentKind.FILE, MediaGuard.declaredKind("audio/mp4", "recording.m4a"))
+            file.writeBytes(movie(track("soun")))
+            assertEquals(MediaGuard.Type("audio/mp4", AttachmentKind.FILE), MediaGuard.inspectFile(file, m4a = true))
+            file.writeBytes(movie(track("soun") + track("vide")))
+            assertNull(MediaGuard.inspectFile(file, m4a = true))
+        } finally {
+            file.delete()
+        }
+    }
 }

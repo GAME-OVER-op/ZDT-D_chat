@@ -16,10 +16,33 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.io.File
 import java.util.Base64
+import java.util.BitSet
 import java.util.UUID
 
 /** Счётчики локальной активности чата: отправлено, получено, время запуска. */
 data class ChatCounters(val sent: Long, val received: Long, val startedAtMs: Long)
+
+/**
+ * Незавершённая передача вложения. Переживает перезапуск процесса и смену маршрута:
+ * [parts] — индексы уже отправленных (isOutgoing) или уже записанных на диск частей.
+ */
+internal data class AttachmentTransferState(
+    val id: String,
+    val localPath: String,
+    val sha256: String,
+    val total: Int,
+    val conversationId: String,
+    val parts: BitSet = BitSet(),
+    val outgoing: Boolean = true,
+    val startedAtMs: Long = System.currentTimeMillis(),
+)
+
+internal data class ChatStoreSnapshot(
+    val messages: List<ChatMessage>,
+    val peers: List<ChatPeer>,
+    val conversations: List<ChatConversation>,
+    val counters: ChatCounters,
+)
 
 /** Профиль «я»: хранится отдельной строкой PR и не привязан к конкретному пиру. */
 private data class MyProfile(
@@ -51,6 +74,9 @@ private data class ConversationMeta(
  *   V|<peerKeyB64>|<displayNameB64>|<cryptoIdB64>|<encrypted>|<readTs> — метаданные беседы
  *   C|<sent>|<received>|<startedAtMs>
  *   S|<id>|<lastSeenMs>     — виденные id для защиты от повторной доставки
+ *   T|<transferB64>|<pathB64>|<shaB64>|<total>|<chatB64>|<outgoing>|<startedAtMs>|<partsCsv>
+ *                           — незавершённые передачи вложений
+ *   R|<aliasB64>|<messageIdB64> — второй id сообщения с вложением (для реакций)
  *
  * Старые строки M (9–13 полей) и A (4 поля) грузятся как раньше: недостающие значения
  * считаются пустыми, conversationId — "general". Сохранение атомарное: уникальный
@@ -66,6 +92,10 @@ class ChatStore(private val storageFile: File) {
     private val attachmentMap = LinkedHashMap<String, ChatAttachment>()
     /** readTs — отметка прочтения: входящие старше не считаются непрочитанными. */
     private val conversationMeta = LinkedHashMap<String, ConversationMeta>()
+    /** Ключ — "o:wireId" для исходящих и "i:localId" для входящих передач. */
+    private val transfers = LinkedHashMap<String, AttachmentTransferState>()
+    /** Алиас вида file-<хэш> для сообщения, сохранённого под другим id. */
+    private val messageAliases = LinkedHashMap<String, String>()
     private var myProfile: MyProfile? = null
 
     private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
@@ -80,8 +110,12 @@ class ChatStore(private val storageFile: File) {
     private val _counters = MutableStateFlow(ChatCounters(0L, 0L, System.currentTimeMillis()))
     val counters: StateFlow<ChatCounters> = _counters.asStateFlow()
 
-    private var peerTimeoutMs: Long = AutoConfig.PEER_TIMEOUT_MS
+    private val _snapshots = MutableStateFlow(ChatStoreSnapshot(emptyList(), emptyList(), emptyList(), _counters.value))
+    internal val snapshots: StateFlow<ChatStoreSnapshot> = _snapshots.asStateFlow()
+
+    @Volatile private var peerTimeoutMs: Long = AutoConfig.PEER_TIMEOUT_MS
     private var closed: Boolean = false
+    private var canWrite = true
 
     init {
         load()
@@ -89,25 +123,63 @@ class ChatStore(private val storageFile: File) {
 
     /** Добавить сообщение. false — id уже виден (дубли и replay не попадают в историю). */
     @Synchronized
-    fun addMessage(msg: ChatMessage): Boolean {
+    fun addMessage(msg: ChatMessage): Boolean = insertMessage(msg, countSent = false)
+
+    @Synchronized
+    internal fun recordOutgoing(msg: ChatMessage): Boolean = insertMessage(msg, countSent = true)
+
+    private fun insertMessage(msg: ChatMessage, countSent: Boolean): Boolean {
         if (PrivateOutbox.pending(msg) && messageList.count(PrivateOutbox::pending) >= PrivateOutbox.LIMIT) return false
         if (!rememberId(msg.id)) return false
         val oldAttachment = msg.attachment?.id?.let(attachmentMap::get)
-        messageList.add(msg)
+        insertByTimestamp(msg)
         rememberAttachment(attachmentMap, msg.attachment)
-        messageList.sortBy { it.timestampMs }
-        trimHistory()
-        if (!save() && (PrivateOutbox.pending(msg) || msg.attachment != null)) {
+        val evicted = trimHistory()
+        val counters = _counters.value.let { if (countSent) it.copy(sent = it.sent + 1L) else it }
+        if (!save(counters) && (countSent || PrivateOutbox.pending(msg) || msg.attachment != null)) {
+            restoreEvicted(evicted)
             messageList.remove(msg)
             seenIds.remove(msg.id)
             msg.attachment?.id?.let { id ->
                 if (oldAttachment == null) attachmentMap.remove(id) else attachmentMap[id] = oldAttachment
             }
-            publishMessages()
             return false
         }
-        publishMessages()
+        publish(messages = true, summaries = true, counters = counters)
         return true
+    }
+
+    /** A validated history batch contains synced text only; persist it in one transaction. */
+    @Synchronized
+    internal fun addSyncedMessages(batch: List<ChatMessage>): List<ChatMessage> {
+        val accepted = batch.filter { it.delivery == "SYNCED" && !it.outgoing && it.attachment == null &&
+            rememberId(it.id, prune = false) }
+        if (accepted.isEmpty()) return emptyList()
+        val previousMeta = HashMap<String, ConversationMeta?>()
+        for (message in accepted) {
+            val id = message.conversationId
+            if (id.isEmpty() || id == GENERAL_ID || id != message.authorKeyHex || message.authorCryptoId.isBlank()) continue
+            if (id !in previousMeta) previousMeta[id] = conversationMeta[id]
+            val old = conversationMeta[id]
+            conversationMeta[id] = ConversationMeta(old?.displayName.orEmpty(), message.authorCryptoId, old?.readTs ?: 0L)
+        }
+        accepted.forEach(::insertByTimestamp)
+        val evicted = trimHistory()
+        if (!save()) {
+            restoreEvicted(evicted)
+            for (added in accepted) {
+                val index = messageList.indexOfFirst { it === added }
+                if (index >= 0) messageList.removeAt(index)
+                seenIds.remove(added.id)
+            }
+            for ((id, previous) in previousMeta) {
+                if (previous == null) conversationMeta.remove(id) else conversationMeta[id] = previous
+            }
+            return emptyList()
+        }
+        trimSeenIds()
+        publish(messages = true, summaries = true)
+        return accepted
     }
 
     /**
@@ -119,39 +191,33 @@ class ChatStore(private val storageFile: File) {
         val accepted = rememberId(message.id)
         val oldAttachment = message.attachment?.id?.let(attachmentMap::get)
         val previous = peerMap[peer.publicKeyHex]
-        val peerChanged = previous == null ||
-            previous.cryptoId != peer.cryptoId ||
-            previous.role != peer.role ||
-            previous.transport != peer.transport
-        peerMap[peer.publicKeyHex] = keepNewerProfile(peer, previous)
-        if (accepted) {
-            messageList.add(message)
+        val effectivePeer = mergePeer(peer, previous)
+        peerMap[peer.publicKeyHex] = effectivePeer
+        val summaries = affectsConversations(effectivePeer, previous)
+        val peerChanged = summaries || previous == null || previous.role != effectivePeer.role || previous.statusText != effectivePeer.statusText
+        val evicted = if (accepted) {
+            insertByTimestamp(message)
             rememberAttachment(attachmentMap, message.attachment)
-            messageList.sortBy { it.timestampMs }
             trimHistory()
-        }
-        if (accepted) {
-            _counters.value = _counters.value.copy(received = _counters.value.received + 1L)
-        }
+        } else emptyList()
+        val counters = _counters.value.let { if (accepted) it.copy(received = it.received + 1L) else it }
         // A receiver must not ACK a private message it could not persist. Leave it eligible
         // for the sender's next retry (including the same signed message ID).
-        if ((accepted || peerChanged) && !save() && accepted) {
+        if ((accepted || peerChanged) && !save(counters) && accepted) {
+            restoreEvicted(evicted)
             messageList.remove(message)
             seenIds.remove(message.id)
             message.attachment?.id?.let { id ->
                 if (oldAttachment == null) attachmentMap.remove(id) else attachmentMap[id] = oldAttachment
             }
-            _counters.value = _counters.value.copy(received = _counters.value.received - 1L)
-            publishPeers()
-            publishMessages()
+            publish(peers = effectivePeer != previous, summaries = summaries)
             return false
         }
-        publishPeers()
-        if (accepted) publishMessages()
+        publish(messages = accepted, peers = effectivePeer != previous, summaries = summaries || accepted, counters = counters)
         return accepted
     }
 
-    /** Добавить или заменить пира. Смена только lastSeen на диск не пишется. */
+    /** Обновить профиль пира. Текущая связность (lastSeen/маршрут) не требует записи истории. */
     @Synchronized
     fun addPeer(peer: ChatPeer) {
         var effective = peer
@@ -177,26 +243,30 @@ class ChatStore(private val storageFile: File) {
             }
         }
         val previous = peerMap[effective.publicKeyHex]
-        effective = keepNewerProfile(effective, previous)
-        val meaningfulChange = previous == null ||
-            previous.cryptoId != effective.cryptoId ||
-            previous.role != effective.role ||
-            previous.transport != effective.transport ||
-            previous.isSelf != effective.isSelf ||
-            previous.displayName != effective.displayName ||
-            previous.statusText != effective.statusText ||
-            previous.avatarBase64 != effective.avatarBase64 ||
-            previous.profileVersion != effective.profileVersion
+        effective = mergePeer(effective, previous)
+        val summaries = affectsConversations(effective, previous)
+        val meaningfulChange = summaries || previous == null ||
+            previous.role != effective.role || previous.statusText != effective.statusText
         peerMap[effective.publicKeyHex] = effective
-        publishPeers()
         if (meaningfulChange) save()
+        if (effective != previous) publish(peers = true, summaries = summaries)
     }
 
-    private fun keepNewerProfile(incoming: ChatPeer, previous: ChatPeer?): ChatPeer =
-        if (previous != null && previous.profileVersion > incoming.profileVersion) incoming.copy(
+    private fun mergePeer(incoming: ChatPeer, previous: ChatPeer?): ChatPeer {
+        if (previous == null) return incoming
+        val latest = if (incoming.lastSeenAtMs < previous.lastSeenAtMs) incoming.copy(
+            lastSeenAtMs = previous.lastSeenAtMs, transport = previous.transport,
+        ) else incoming
+        return if (previous.profileVersion > latest.profileVersion) latest.copy(
             displayName = previous.displayName, statusText = previous.statusText,
             avatarBase64 = previous.avatarBase64, profileVersion = previous.profileVersion,
-        ) else incoming
+        ) else latest
+    }
+
+    private fun affectsConversations(next: ChatPeer, previous: ChatPeer?): Boolean = previous == null ||
+        previous.cryptoId != next.cryptoId || previous.isSelf != next.isSelf ||
+        previous.displayName != next.displayName || previous.avatarBase64 != next.avatarBase64 ||
+        previous.profileVersion != next.profileVersion
 
     /** Установить таймаут онлайн-пиров. Сама проверка делается в [onlinePeers]. */
     @Synchronized
@@ -205,9 +275,8 @@ class ChatStore(private val storageFile: File) {
     }
 
     /** Онлайн = не старше таймаута. Локальный пир всегда считается онлайн. */
-    @Synchronized
     fun onlinePeers(nowMs: Long): List<ChatPeer> =
-        peerMap.values.filter { it.isSelf || nowMs - it.lastSeenAtMs <= peerTimeoutMs }
+        snapshots.value.peers.filter { it.isSelf || nowMs - it.lastSeenAtMs <= peerTimeoutMs }
 
     /**
      * Миграция старых сообщений: в早期 версии входящий личный кадр сохранялся
@@ -219,9 +288,21 @@ class ChatStore(private val storageFile: File) {
         val index = messageList.indexOfFirst { it.id == messageId }
         if (index < 0 || messageList[index].conversationId == conversationId) return
         messageList[index] = messageList[index].copy(conversationId = conversationId)
-        publishMessages()
-        computeConversations().let { _conversations.value = it }
         save()
+        publish(messages = true, summaries = true)
+    }
+
+    @Synchronized
+    internal fun migrateIncomingConversations(selfKey: String) {
+        var changed = false
+        for ((index, message) in messageList.withIndex()) {
+            if (message.conversationId != selfKey || message.outgoing || message.authorKeyHex.isBlank()) continue
+            messageList[index] = message.copy(conversationId = message.authorKeyHex)
+            changed = true
+        }
+        if (!changed) return
+        save()
+        publish(messages = true, summaries = true)
     }
 
     /** Обновить статус доставки уже сохранённого исходящего сообщения. */
@@ -232,8 +313,8 @@ class ChatStore(private val storageFile: File) {
         if (messageList[index].attachment != null) return // text ACK is not a completed FILE receipt
         if (messageList[index].delivery == "DELIVERED") return
         messageList[index] = messageList[index].copy(delivery = delivery)
-        publishMessages()
         save()
+        publish(messages = true)
     }
 
     /**
@@ -242,7 +323,7 @@ class ChatStore(private val storageFile: File) {
      */
     @Synchronized
     fun addReaction(messageId: String, reaction: ChatReaction, remove: Boolean): Boolean {
-        val index = messageList.indexOfFirst { it.id == messageId }
+        val index = messageList.indexOfFirst { it.id == resolveMessageId(messageId) }
         if (index < 0) return false
         val message = messageList[index]
         val hasReaction = message.reactions.any {
@@ -257,28 +338,35 @@ class ChatStore(private val storageFile: File) {
             message.reactions + reaction
         }
         messageList[index] = message.copy(reactions = next)
-        publishMessages()
         save()
+        publish(messages = true)
         return true
     }
 
     /** Live progress is transient; persisted delivery transitions survive a restart. */
     @Synchronized
-    internal fun updateAttachmentSend(id: String, parts: Int, delivery: String? = null, confirmedBy: String? = null) {
+    internal fun updateAttachmentSend(id: String, parts: Int, delivery: String? = null, confirmedBy: String? = null,
+        confirmedDigest: String = ""): Boolean {
         val index = messageList.indexOfFirst { it.id == id && it.outgoing }
-        if (index == -1) return
+        if (index == -1) return false
         val message = messageList[index]
-        val attachment = message.attachment ?: return
-        if (message.delivery == "DELIVERED") return
-        if (delivery == "DELIVERED" && (confirmedBy == null || confirmedBy != message.conversationId)) return
+        val attachment = message.attachment ?: return false
+        if (delivery == "DELIVERED" && (confirmedBy == null || confirmedBy != message.conversationId ||
+                confirmedDigest != attachment.sha256)) return false
+        if (message.delivery == "DELIVERED") return true
         val progress = if (delivery == "DELIVERED") attachment.chunksTotal else parts.coerceIn(0, attachment.chunksTotal)
         val updated = attachment.copy(chunksReceived = maxOf(attachment.chunksReceived, progress))
         val next = message.copy(attachment = updated, delivery = delivery ?: message.delivery)
-        if (next == message) return
+        if (next == message) return true
         attachmentMap[attachment.id] = updated
         messageList[index] = next
-        if (next.delivery != message.delivery) save()
-        publishMessages()
+        if (next.delivery != message.delivery && !save() && next.delivery == "DELIVERED") {
+            attachmentMap[attachment.id] = attachment
+            messageList[index] = message
+            return false
+        }
+        publish(messages = true)
+        return true
     }
 
     /** Записать или обновить прогресс получения вложения по его transferId. */
@@ -296,6 +384,7 @@ class ChatStore(private val storageFile: File) {
             localPath = localPath.ifEmpty { current?.localPath ?: "" },
             kind = current?.kind ?: AttachmentKind.FILE,
             warning = warning.ifEmpty { current?.warning.orEmpty() },
+            sha256 = current?.sha256.orEmpty(),
         )
         attachmentMap[transferId] = updated
         // ВАЖНО: обновляем и само сообщение — иначе картинка останется с пустым localPath
@@ -313,6 +402,7 @@ class ChatStore(private val storageFile: File) {
                     localPath = if (updated.warning.isNotEmpty()) "" else updated.localPath.ifEmpty { base.localPath },
                     kind = if (updated.name.isEmpty()) base.kind else updated.kind,
                     warning = updated.warning.ifEmpty { base.warning },
+                    sha256 = updated.sha256.ifEmpty { base.sha256 },
                 )
             )
         }
@@ -321,7 +411,7 @@ class ChatStore(private val storageFile: File) {
             if (message != null) messageList[index] = message
             return false
         }
-        if (message != null) publishMessages()
+        if (message != null) publish(messages = true)
         return true
     }
 
@@ -329,9 +419,66 @@ class ChatStore(private val storageFile: File) {
     @Synchronized
     fun attachments(): Map<String, ChatAttachment> = attachmentMap.toMap()
 
-    /** Сообщение по id или null, если его нет в истории. */
+    /** Сообщение по id или его алиасу; null, если его нет в истории. */
     @Synchronized
-    fun findMessage(id: String): ChatMessage? = messageList.firstOrNull { it.id == id }
+    fun findMessage(id: String): ChatMessage? {
+        val resolved = resolveMessageId(id)
+        return snapshots.value.messages.firstOrNull { it.id == resolved }
+    }
+
+    /**
+     * Запомнить второй id сообщения с вложением. Отправитель знает его как file-<nonce>,
+     * получатель — как file-<хэш>; обе стороны должны находить реакции по любому из id.
+     */
+    @Synchronized
+    internal fun putMessageAlias(alias: String, messageId: String): Boolean {
+        if (alias.isBlank() || messageId.isBlank() || alias == messageId) return false
+        if (messageAliases[alias] == messageId) return false
+        if (messageAliases.size >= MAX_MESSAGE_ALIASES) messageAliases.remove(messageAliases.keys.first())
+        messageAliases[alias] = messageId
+        return save()
+    }
+
+    private fun resolveMessageId(id: String): String = messageAliases[id] ?: id
+
+    private fun transferKey(id: String, outgoing: Boolean): String = if (outgoing) "o:$id" else "i:$id"
+
+    /** Начать или заменить состояние передачи. Возвращает false, если записать не удалось. */
+    @Synchronized
+    internal fun recordAttachmentTransfer(state: AttachmentTransferState): Boolean {
+        if (state.id.isBlank() || state.total <= 0) return false
+        transfers[transferKey(state.id, state.outgoing)] = state.copy(parts = state.parts.clone() as BitSet)
+        return save()
+    }
+
+    @Synchronized
+    internal fun attachmentTransfer(id: String, outgoing: Boolean): AttachmentTransferState? =
+        transfers[transferKey(id, outgoing)]?.let { it.copy(parts = it.parts.clone() as BitSet) }
+
+    @Synchronized
+    internal fun outgoingAttachmentTransfers(): List<AttachmentTransferState> = transfers.values
+        .filter { it.outgoing }
+        .map { it.copy(parts = it.parts.clone() as BitSet) }
+
+    @Synchronized
+    internal fun incomingAttachmentTransfers(): List<AttachmentTransferState> = transfers.values
+        .filterNot { it.outgoing }
+        .map { it.copy(parts = it.parts.clone() as BitSet) }
+
+    /** Отметить часть как отправленную/полученную; [persist] решает, писать ли диск сразу. */
+    @Synchronized
+    internal fun markAttachmentTransferPart(id: String, outgoing: Boolean, index: Int, persist: Boolean): Boolean {
+        val state = transfers[transferKey(id, outgoing)] ?: return false
+        if (index < 0 || index >= state.total || state.parts[index]) return false
+        state.parts.set(index)
+        return !persist || save()
+    }
+
+    @Synchronized
+    internal fun forgetAttachmentTransfer(id: String, outgoing: Boolean): Boolean {
+        if (transfers.remove(transferKey(id, outgoing)) == null) return false
+        return save()
+    }
 
     @Synchronized
     fun changeMessage(id: String, author: String, chat: String, revision: Long, wire: String, text: String?): Boolean {
@@ -343,7 +490,7 @@ class ChatStore(private val storageFile: File) {
         messageList[index] = if (text == null) old.copy(text = "", attachment = null, reactions = emptyList(), wire = "",
             revisionAt = revision, revisionWire = wire, deleted = true) else old.copy(text = text, revisionAt = revision, revisionWire = wire)
         if (!save()) { messageList[index] = old; return false }
-        publishMessages()
+        publish(messages = true, summaries = true)
         return true
     }
 
@@ -353,16 +500,16 @@ class ChatStore(private val storageFile: File) {
         if (index < 0) return false
         val old = messageList.removeAt(index)
         if (!save()) { messageList.add(index, old); return false }
-        publishMessages()
+        publish(messages = true, summaries = true)
         return true
     }
 
     @Synchronized
     fun clearConversation(chat: String): Boolean {
         val before = messageList.toList()
-        messageList.removeAll { it.conversationId == chat }
+        if (!messageList.removeAll { it.conversationId == chat }) return true
         if (!save()) { messageList.clear(); messageList.addAll(before); return false }
-        publishMessages()
+        publish(messages = true, summaries = true)
         return true
     }
 
@@ -375,27 +522,31 @@ class ChatStore(private val storageFile: File) {
     ) {
         if (peerKeyHex.isBlank()) return
         val previous = conversationMeta[peerKeyHex]
-        conversationMeta[peerKeyHex] = ConversationMeta(
+        val next = ConversationMeta(
             displayName = displayName.ifEmpty { previous?.displayName ?: "" },
             cryptoId = cryptoId.ifEmpty { previous?.cryptoId ?: "" },
             readTs = previous?.readTs ?: 0L
         )
-        publishConversations()
+        if (previous == next) return
+        conversationMeta[peerKeyHex] = next
         save()
+        publish(summaries = true)
     }
 
     /** Отметить беседу прочитанной: непрочитанными останутся только новые входящие. */
     @Synchronized
-    fun markConversationRead(id: String) {
+    fun markConversationRead(id: String, displayName: String = "", cryptoId: String = "") {
         if (id.isBlank()) return
         val previous = conversationMeta[id]
-        conversationMeta[id] = ConversationMeta(
-            displayName = previous?.displayName ?: "",
-            cryptoId = previous?.cryptoId ?: "",
-            readTs = System.currentTimeMillis()
+        val next = ConversationMeta(
+            displayName = displayName.ifEmpty { previous?.displayName.orEmpty() },
+            cryptoId = cryptoId.ifEmpty { previous?.cryptoId.orEmpty() },
+            readTs = maxOf(previous?.readTs ?: 0L, System.currentTimeMillis()),
         )
-        publishConversations()
+        if (next == previous) return
+        conversationMeta[id] = next
         save()
+        publish(summaries = true)
     }
 
     /** Общий чат первый, затем личные беседы; сводка считается из сообщений и пиров. */
@@ -407,20 +558,14 @@ class ChatStore(private val storageFile: File) {
             // Старые версии могли сохранить «диалог с собой» — такие беседы не показываем.
             if (id.isNotBlank() && id != selfKey) ids.add(id)
         }
-        for (message in messageList) {
-            if (message.conversationId.isNotEmpty() && message.conversationId != selfKey) {
-                ids.add(message.conversationId)
-            }
-        }
-
         val lastByConversation = HashMap<String, ChatMessage>()
         val unreadByConversation = HashMap<String, Int>()
         for (message in messageList) {
             val id = message.conversationId.ifEmpty { GENERAL_ID }
-            val previous = lastByConversation[id]
-            if (previous == null || message.timestampMs >= previous.timestampMs) {
-                lastByConversation[id] = message
-            }
+            if (id == selfKey) continue
+            ids.add(id)
+            // messageList is already in timestamp order (including equal-timestamp insertion order).
+            lastByConversation[id] = message
             if (!message.outgoing && message.delivery == "RECEIVED") {
                 val readTs = conversationMeta[id]?.readTs ?: 0L
                 if (message.timestampMs > readTs) {
@@ -451,22 +596,16 @@ class ChatStore(private val storageFile: File) {
         }
     }
 
-    private fun publishConversations() {
-        _conversations.value = computeConversations()
-    }
-
     /**
      * Подписанные wire-кадры для синхронизации истории: только непустые [ChatMessage.wire],
      * у которых timestampMs >= [sinceMs], старые сначала, не больше [limit] штук.
      */
-    @Synchronized
     fun framesForHistory(sinceMs: Long, limit: Int, recipient: String = "", includeGeneral: Boolean = true): List<String> {
         if (limit <= 0) return emptyList()
-        return messageList.asSequence()
+        return snapshots.value.messages.asSequence()
             .filter { (it.timestampMs >= sinceMs || it.revisionAt >= sinceMs) && (it.wire.isNotEmpty() || it.revisionWire.isNotEmpty()) }
             .filterNot { PrivateOutbox.pending(it) || it.delivery == "KEY_CHANGED" || it.delivery == "EXPIRED" }
             .filter { (includeGeneral && it.conversationId == GENERAL_ID) || (recipient.isNotEmpty() && it.outgoing && it.conversationId == recipient) }
-            .sortedBy { it.timestampMs }
             .flatMap { sequenceOf(it.wire, it.revisionWire).filter(String::isNotEmpty) }
             .take(limit)
             .toList()
@@ -475,16 +614,16 @@ class ChatStore(private val storageFile: File) {
     @Synchronized
     fun incrementSent(): Long {
         val next = _counters.value.copy(sent = _counters.value.sent + 1L)
-        _counters.value = next
-        save()
+        save(next)
+        publish(counters = next)
         return next.sent
     }
 
     @Synchronized
     fun incrementReceived(): Long {
         val next = _counters.value.copy(received = _counters.value.received + 1L)
-        _counters.value = next
-        save()
+        save(next)
+        publish(counters = next)
         return next.received
     }
 
@@ -493,8 +632,8 @@ class ChatStore(private val storageFile: File) {
     fun clearMessages() {
         if (messageList.isEmpty()) return
         messageList.clear()
-        publishMessages()
         save()
+        publish(messages = true, summaries = true)
     }
 
     /** Финальное сохранение. Дальнейшие изменения остаются только в памяти. */
@@ -505,11 +644,11 @@ class ChatStore(private val storageFile: File) {
         closed = true
     }
 
-    private fun rememberId(id: String): Boolean {
+    private fun rememberId(id: String, prune: Boolean = true): Boolean {
         if (id.isBlank()) return false
         if (seenIds.containsKey(id)) return false
         seenIds[id] = System.currentTimeMillis()
-        trimSeenIds()
+        if (prune) trimSeenIds()
         return true
     }
 
@@ -521,51 +660,74 @@ class ChatStore(private val storageFile: File) {
         }
     }
 
-    private fun trimHistory() {
+    private fun insertByTimestamp(message: ChatMessage) {
+        if (messageList.lastOrNull()?.timestampMs?.let { it > message.timestampMs } != true) {
+            messageList.add(message)
+            return
+        }
+        var lo = 0
+        var hi = messageList.size
+        while (lo < hi) {
+            val mid = (lo + hi) ushr 1
+            if (messageList[mid].timestampMs <= message.timestampMs) lo = mid + 1 else hi = mid
+        }
+        messageList.add(lo, message)
+    }
+
+    private fun trimHistory(): List<Pair<Int, ChatMessage>> {
+        if (messageList.size <= AutoConfig.MESSAGE_HISTORY_LIMIT) return emptyList()
+        val evicted = ArrayList<Pair<Int, ChatMessage>>()
         while (messageList.size > AutoConfig.MESSAGE_HISTORY_LIMIT) {
             val removable = messageList.indexOfFirst { !PrivateOutbox.pending(it) }
             if (removable < 0) break
-            messageList.removeAt(removable)
+            evicted += removable to messageList.removeAt(removable)
         }
+        return evicted
     }
 
-    private fun publishMessages() {
-        _messages.value = messageList.toList()
-        publishConversations()
+    private fun restoreEvicted(evicted: List<Pair<Int, ChatMessage>>) {
+        for ((index, message) in evicted.asReversed()) messageList.add(index, message)
     }
 
-    private fun publishPeers() {
-        _peers.value = peerMap.values.toList()
-        publishConversations()
+    private fun publish(messages: Boolean = false, peers: Boolean = false, summaries: Boolean = false,
+                        counters: ChatCounters = _counters.value) {
+        if (messages) _messages.value = messageList.toList()
+        if (peers) _peers.value = peerMap.values.toList()
+        if (summaries) _conversations.value = computeConversations()
+        _counters.value = counters
+        _snapshots.value = ChatStoreSnapshot(_messages.value, _peers.value, _conversations.value, counters)
     }
 
     private fun load() {
         if (!storageFile.isFile) return
-        val raw = try {
-            storageFile.readText(Charsets.UTF_8)
-        } catch (_: Throwable) {
-            // Файл есть, но прочитать его нельзя: сохраняем Original под другим именем,
-            // чтобы следующая запись не уничтожила историю без следа.
-            runCatching {
-                storageFile.renameTo(File(storageFile.path + ".unreadable-" + System.currentTimeMillis()))
-            }
-            return
-        }
         val loadedMessages = mutableListOf<ChatMessage>()
         val loadedPeers = LinkedHashMap<String, ChatPeer>()
         val loadedSeen = LinkedHashMap<String, Long>()
         val loadedAttachments = LinkedHashMap<String, ChatAttachment>()
         val loadedConversations = LinkedHashMap<String, ConversationMeta>()
+        val loadedTransfers = LinkedHashMap<String, AttachmentTransferState>()
+        val loadedAliases = LinkedHashMap<String, String>()
         var loadedCounters: ChatCounters? = null
         var loadedProfile: MyProfile? = null
-        for (line in raw.lineSequence()) {
-            parseMessage(line)?.let { loadedMessages += it; continue }
-            parsePeer(line)?.let { loadedPeers[it.publicKeyHex] = it; continue }
-            parseAttachment(line)?.let { loadedAttachments[it.id] = it; continue }
-            parseProfile(line)?.let { loadedProfile = it; continue }
-            parseConversation(line)?.let { loadedConversations[it.first] = it.second; continue }
-            parseCounters(line)?.let { loadedCounters = it; continue }
-            parseSeen(line)?.let { loadedSeen[it.first] = it.second }
+        try {
+            storageFile.bufferedReader(Charsets.UTF_8).useLines { lines ->
+                for (line in lines) when {
+                    line.startsWith("M|") -> parseMessage(line)?.let { loadedMessages += it }
+                    line.startsWith("P|") -> parsePeer(line)?.let { loadedPeers[it.publicKeyHex] = it }
+                    line.startsWith("A|") -> parseAttachment(line)?.let { loadedAttachments[it.id] = it }
+                    line.startsWith("PR|") -> parseProfile(line)?.let { loadedProfile = it }
+                    line.startsWith("V|") -> parseConversation(line)?.let { loadedConversations[it.first] = it.second }
+                    line.startsWith("C|") -> parseCounters(line)?.let { loadedCounters = it }
+                    line.startsWith("S|") -> parseSeen(line)?.let { loadedSeen[it.first] = it.second }
+                    line.startsWith("T|") -> parseTransfer(line)?.let { loadedTransfers[transferKey(it.id, it.outgoing)] = it }
+                    line.startsWith("R|") -> parseAlias(line)?.let { loadedAliases[it.first] = it.second }
+                }
+            }
+        } catch (_: Exception) {
+            // Keep an unreadable file instead of silently replacing it on the next write.
+            canWrite = runCatching { storageFile.renameTo(File(storageFile.path + ".unreadable-" + System.currentTimeMillis())) }
+                .getOrDefault(false)
+            return
         }
         for (message in loadedMessages) rememberAttachment(loadedAttachments, message.attachment)
         myProfile = loadedProfile
@@ -594,9 +756,11 @@ class ChatStore(private val storageFile: File) {
         attachmentMap.putAll(loadedAttachments)
         conversationMeta.clear()
         conversationMeta.putAll(loadedConversations)
-        loadedCounters?.let { _counters.value = it }
-        publishMessages()
-        publishPeers()
+        transfers.clear()
+        transfers.putAll(loadedTransfers)
+        messageAliases.clear()
+        messageAliases.putAll(loadedAliases)
+        publish(messages = true, peers = true, summaries = true, counters = loadedCounters ?: _counters.value)
     }
 
     private fun parseMessage(line: String): ChatMessage? {
@@ -624,7 +788,7 @@ class ChatStore(private val storageFile: File) {
                 if (!message.outgoing || message.attachment == null) message
                 else when (message.delivery) {
                     "SENDING" -> message.copy(delivery = "FAILED")
-                    "WAIT_ACK" -> message.copy(delivery = "SENT")
+                    "WAIT_ACK" -> message.copy(delivery = if (message.attachment.sha256.isEmpty()) "SENT" else "FAILED")
                     else -> message
                 }
             }
@@ -716,6 +880,52 @@ class ChatStore(private val storageFile: File) {
         }
     }
 
+    private fun parseTransfer(line: String): AttachmentTransferState? {
+        val p = line.split('|', limit = 9)
+        if (p.size != 9 || p[0] != "T") return null
+        return try {
+            val total = p[4].toInt()
+            if (total <= 0) return null
+            AttachmentTransferState(
+                id = unb64(p[1]), localPath = unb64(p[2]), sha256 = unb64(p[3]), total = total,
+                conversationId = unb64(p[5]), outgoing = p[6] == "1", startedAtMs = p[7].toLong(),
+                parts = decodeParts(p[8], total),
+            )
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun parseAlias(line: String): Pair<String, String>? {
+        val p = line.split('|', limit = 3)
+        if (p.size != 3 || p[0] != "R") return null
+        return try {
+            unb64(p[1]) to unb64(p[2])
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    private fun encodeParts(parts: BitSet): String = buildString {
+        var index = parts.nextSetBit(0)
+        while (index >= 0) {
+            if (isNotEmpty()) append(',')
+            append(index)
+            index = parts.nextSetBit(index + 1)
+        }
+    }
+
+    private fun decodeParts(value: String, total: Int): BitSet {
+        val parts = BitSet(total)
+        if (value.isEmpty()) return parts
+        for (item in value.split(',')) {
+            val index = item.toIntOrNull() ?: return BitSet(total)
+            if (index !in 0 until total) return BitSet(total)
+            parts.set(index)
+        }
+        return parts
+    }
+
     private fun rememberAttachment(
         target: MutableMap<String, ChatAttachment>,
         attachment: ChatAttachment?
@@ -735,6 +945,7 @@ class ChatStore(private val storageFile: File) {
         localPath = if (a.warning.isNotEmpty() || b.warning.isNotEmpty()) "" else a.localPath.ifEmpty { b.localPath },
         kind = if (a.kind == AttachmentKind.FILE) b.kind else a.kind,
         warning = a.warning.ifEmpty { b.warning },
+        sha256 = a.sha256.ifEmpty { b.sha256 },
     )
 
     private fun encodeAttachment(attachment: ChatAttachment): String = b64(
@@ -749,6 +960,7 @@ class ChatStore(private val storageFile: File) {
                 attachment.localPath,
                 attachment.kind.name,
                 attachment.warning,
+                attachment.sha256,
             )
         )
     )
@@ -757,7 +969,7 @@ class ChatStore(private val storageFile: File) {
         if (value.isEmpty()) return null
         return try {
             val decoded = unb64(value)
-            val f = FieldCodec.decode(decoded, 9) ?: FieldCodec.decode(decoded, 8) ?: return null
+            val f = FieldCodec.decode(decoded, 10) ?: FieldCodec.decode(decoded, 9) ?: FieldCodec.decode(decoded, 8) ?: return null
             ChatAttachment(
                 id = f[0],
                 name = f[1],
@@ -769,6 +981,7 @@ class ChatStore(private val storageFile: File) {
                 kind = runCatching { AttachmentKind.valueOf(f[7]) }
                     .getOrDefault(AttachmentKind.FILE),
                 warning = f.getOrNull(8).orEmpty(),
+                sha256 = f.getOrNull(9).orEmpty(),
             )
         } catch (_: Throwable) {
             null
@@ -810,12 +1023,12 @@ class ChatStore(private val storageFile: File) {
         return parts
     }
 
-    @Synchronized
-    private fun save(): Boolean {
-        if (closed) return false
+    private fun save(counters: ChatCounters = _counters.value): Boolean {
+        if (closed || !canWrite) return false
+        val tmp = File(storageFile.path + ".tmp-" + UUID.randomUUID())
+        var committed = false
         try {
             storageFile.parentFile?.let { if (!it.exists()) it.mkdirs() }
-            val tmp = File(storageFile.path + ".tmp-" + UUID.randomUUID())
             tmp.bufferedWriter(Charsets.UTF_8).use { writer ->
                 for (m in messageList) {
                     writer.write(
@@ -864,21 +1077,32 @@ class ChatStore(private val storageFile: File) {
                     )
                     writer.newLine()
                 }
-                val c = _counters.value
-                writer.write("C|${c.sent}|${c.received}|${c.startedAtMs}")
+                writer.write("C|${counters.sent}|${counters.received}|${counters.startedAtMs}")
                 writer.newLine()
                 for ((id, ts) in seenIds) {
                     writer.write("S|${b64(id)}|$ts")
                     writer.newLine()
                 }
+                for (transfer in transfers.values) {
+                    writer.write(listOf(
+                        "T", b64(transfer.id), b64(transfer.localPath), b64(transfer.sha256),
+                        transfer.total.toString(), b64(transfer.conversationId),
+                        if (transfer.outgoing) "1" else "0", transfer.startedAtMs.toString(),
+                        encodeParts(transfer.parts),
+                    ).joinToString("|"))
+                    writer.newLine()
+                }
+                for ((alias, id) in messageAliases) {
+                    writer.write("R|${b64(alias)}|${b64(id)}")
+                    writer.newLine()
+                }
             }
-            if (!tmp.renameTo(storageFile)) {
-                tmp.copyTo(storageFile, overwrite = true)
-                tmp.delete()
-            }
-            return true
-        } catch (_: Throwable) {
+            committed = tmp.renameTo(storageFile)
+            return committed
+        } catch (_: Exception) {
             return false
+        } finally {
+            if (!committed) runCatching { tmp.delete() }
         }
     }
 
@@ -890,6 +1114,7 @@ class ChatStore(private val storageFile: File) {
 
     private companion object {
         const val MAX_SEEN_IDS = 5000
+        const val MAX_MESSAGE_ALIASES = 2000
         const val REACTION_SEP = '\u001F'
         const val GENERAL_ID = "general"
     }

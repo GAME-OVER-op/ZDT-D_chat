@@ -9,7 +9,8 @@ import java.util.Base64
  * все параметры вычисляются здесь и не меняются пользователем.
  */
 object AutoConfig {
-    const val APP_VERSION = "1.9.0"
+    /** Версия берётся из Gradle, чтобы экран статистiki и User-Agent не расходились с APK. */
+    val APP_VERSION: String = BuildConfig.VERSION_NAME
 
     /** Метка сообщества. Кадры с другой меткой отбрасываются. */
     val ROOM_ID: String = BuildConfig.COMMUNITY_ROOM_ID.ifEmpty { sha256Hex("ZDT Chat development room").take(16) }
@@ -52,7 +53,8 @@ object AutoConfig {
             MAX_LONG_TEXT_CHARS
         } else {
             when (type) {
-                "ROOM_MSG" -> 14_000
+                "MSG", "ROOM_MSG", ReplyPayload.TYPE -> 16_000
+                ProtectedRoom.HISTORY_TYPE -> 55_000
                 "MSG_EDIT", "MSG_DELETE" -> 24_000
                 CallSignal.TYPE -> 34_000
                 ForwardedFrame.TYPE -> 34_000

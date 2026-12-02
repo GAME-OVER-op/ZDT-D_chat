@@ -50,6 +50,24 @@ class ConversationKeySyncTest {
     }
 
     @Test
+    fun routeChangeKeepsProofAndMissedPollDoesNotAbortExistingTransfer() {
+        val sync = ConversationKeySync(key)
+        val first = checkNotNull(sync.poll(100L))
+        assertTrue(sync.accept(200L, first, ConversationKeySync.makeProof(key, room, first, self, peer), room, self, peer))
+        sync.routeChanged()
+        assertTrue(sync.poll(300L) != null)
+        assertEquals(ConversationSecurity.VERIFIED, sync.status(300L))
+        assertFalse(sync.needsAlternateRoute(300L))
+        assertTrue(sync.needsAlternateRoute(200L + ConversationKeySync.PROOF_TTL_MS / 2))
+        val expired = 200L + ConversationKeySync.PROOF_TTL_MS
+        assertEquals(ConversationSecurity.WAITING, sync.status(expired))
+        assertTrue(sync.allowsContinuation())
+        val fresh = checkNotNull(sync.poll(expired))
+        assertTrue(sync.accept(expired + 1, fresh, ConversationKeySync.NO_KEY, room, self, peer))
+        assertFalse(sync.allowsContinuation())
+    }
+
+    @Test
     fun lateAnswerCannotConfirmEvenWithTheCorrectKey() {
         val sync = ConversationKeySync(key)
         val token = checkNotNull(sync.poll(1_000L))
